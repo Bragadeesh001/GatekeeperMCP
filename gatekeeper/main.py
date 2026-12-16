@@ -9,10 +9,11 @@ from fastapi import FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
+from starlette.middleware.sessions import SessionMiddleware
 
-from gatekeeper import db
+from gatekeeper import auth, db
 from gatekeeper.config import configure_logging, settings
-from gatekeeper.models import error_response
+from gatekeeper.models import ApiError, error_response
 
 REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9-]{8,64}$")
 
@@ -38,6 +39,21 @@ def create_app(role: str) -> FastAPI:
             structlog.contextvars.clear_contextvars()
         response.headers["X-Request-Id"] = request_id
         return response
+
+    if role in ("all", "control"):
+        app.add_middleware(
+            SessionMiddleware,
+            secret_key=settings.gatekeeper_secret_key,
+            session_cookie="gatekeeper_session",
+            max_age=settings.session_max_age_seconds,
+            same_site="lax",
+            https_only=settings.session_cookie_secure,
+        )
+        app.include_router(auth.router)
+
+    @app.exception_handler(ApiError)
+    async def handle_api_error(request: Request, exc: ApiError) -> JSONResponse:
+        return error_response(exc.code, exc.message, exc.status, request.state.request_id)
 
     @app.exception_handler(RequestValidationError)
     async def handle_invalid_request(request: Request, exc: RequestValidationError) -> JSONResponse:

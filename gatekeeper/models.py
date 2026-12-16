@@ -6,7 +6,7 @@ from decimal import Decimal
 from typing import Any, Literal
 
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import ARRAY, BigInteger, Boolean, ForeignKey, Integer, Numeric, Text, func, text
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
@@ -16,12 +16,23 @@ Risk = Literal["read", "write", "destructive"]
 Action = Literal["allow", "hold", "deny"]
 Role = Literal["admin", "reviewer", "read_only"]
 ActorType = Literal["agent", "user", "system", "data_plane"]
+KeyKind = Literal["agent", "wire", "data_plane"]
 
 
 class ErrorBody(BaseModel):
     code: str
     message: str
     request_id: str
+
+
+class ApiError(Exception):
+    """Raised by routes and dependencies; main.py turns it into error_response."""
+
+    def __init__(self, code: str, message: str, status: int) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.status = status
 
 
 def error_response(code: str, message: str, status: int, request_id: str) -> JSONResponse:
@@ -134,3 +145,52 @@ class ChainResult(BaseModel):
     ok: bool
     checked: int
     broken_seq: int | None = None
+
+
+class ApiKeyCreate(BaseModel):
+    label: str = Field(min_length=1, max_length=100)
+    kind: KeyKind
+    scopes: list[str] = []
+
+
+class ApiKeyCreated(BaseModel):
+    """Returned once, at creation. `key` is the only time the plaintext key is ever shown."""
+
+    id: uuid.UUID
+    prefix: str
+    key: str
+
+
+class ApiKeyOut(BaseModel):
+    """Key metadata for listings. Never contains the key or its hash."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    prefix: str
+    label: str
+    kind: KeyKind
+    scopes: list[str]
+    created_by_user_id: uuid.UUID | None
+    created_at: datetime
+    last_used_at: datetime | None
+    revoked_at: datetime | None
+
+
+class AuthenticatedKey(BaseModel):
+    key_id: uuid.UUID
+    organization_id: uuid.UUID
+    kind: KeyKind
+    scopes: list[str]
+
+
+class LoginIn(BaseModel):
+    org_slug: str
+    email: str
+    password: str
+
+
+class SessionUser(BaseModel):
+    user_id: uuid.UUID
+    organization_id: uuid.UUID
+    role: Role

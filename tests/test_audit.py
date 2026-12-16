@@ -9,22 +9,11 @@ from sqlalchemy.exc import DBAPIError
 from gatekeeper import audit, db
 from gatekeeper.config import settings
 from gatekeeper.models import AuditEvent, AuditEventIn
+from tests.conftest import OrgFactory
 
 INSUFFICIENT_PRIVILEGE = "42501"
 EXIT_INTACT = 0
 EXIT_BROKEN = 3
-
-
-async def make_organization(label: str) -> uuid.UUID:
-    """Each test creates its own organization with a unique slug, so tests never share rows."""
-    slug = f"{label}-{uuid.uuid4().hex[:8]}"
-    async with db.system_session() as session:
-        result = await session.execute(
-            text("select gatekeeper_create_organization(:slug, :name)"),
-            {"slug": slug, "name": f"Org {label}"},
-        )
-        organization_id: uuid.UUID = result.scalar_one()
-    return organization_id
 
 
 async def append_events(organization_id: uuid.UUID, count: int) -> None:
@@ -65,8 +54,10 @@ def run_verify_cli(organization_id: uuid.UUID) -> int:
 
 
 @pytest.mark.usefixtures("migrated_db")
-async def test_three_events_get_sequence_numbers_and_linked_hashes() -> None:
-    org = await make_organization("chain")
+async def test_three_events_get_sequence_numbers_and_linked_hashes(
+    org_factory: OrgFactory,
+) -> None:
+    org = await org_factory()
     await append_events(org, 3)
 
     async with db.tenant_session(org) as session:
@@ -94,8 +85,10 @@ async def test_three_events_get_sequence_numbers_and_linked_hashes() -> None:
         "truncate audit_events",
     ],
 )
-async def test_app_role_cannot_change_delete_or_truncate(statement: str) -> None:
-    org = await make_organization("append-only")
+async def test_app_role_cannot_change_delete_or_truncate(
+    statement: str, org_factory: OrgFactory
+) -> None:
+    org = await org_factory()
     await append_events(org, 2)
 
     with pytest.raises(DBAPIError) as caught:
@@ -107,8 +100,8 @@ async def test_app_role_cannot_change_delete_or_truncate(statement: str) -> None
 
 
 @pytest.mark.usefixtures("migrated_db")
-async def test_trigger_blocks_even_the_table_owner() -> None:
-    org = await make_organization("trigger")
+async def test_trigger_blocks_even_the_table_owner(org_factory: OrgFactory) -> None:
+    org = await org_factory()
     await append_events(org, 1)
 
     # The owner role is allowed to update the table, so only the trigger stands in the way.
@@ -126,9 +119,11 @@ async def test_trigger_blocks_even_the_table_owner() -> None:
 
 
 @pytest.mark.usefixtures("migrated_db")
-async def test_tampering_is_detected_and_reported(superuser_engine: Engine) -> None:
-    tampered_org = await make_organization("tampered")
-    intact_org = await make_organization("intact")
+async def test_tampering_is_detected_and_reported(
+    superuser_engine: Engine, org_factory: OrgFactory
+) -> None:
+    tampered_org = await org_factory()
+    intact_org = await org_factory()
     await append_events(tampered_org, 3)
     await append_events(intact_org, 3)
 

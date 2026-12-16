@@ -7,20 +7,9 @@ from sqlalchemy import text
 
 from gatekeeper import db
 from gatekeeper.models import User
+from tests.conftest import OrgFactory
 
 CLOSED_PORT_REDIS_URL = "redis://127.0.0.1:1/0"
-
-
-async def make_organization(label: str) -> uuid.UUID:
-    """Each test creates its own organization with a unique slug, so tests never share rows."""
-    slug = f"{label}-{uuid.uuid4().hex[:8]}"
-    async with db.system_session() as session:
-        result = await session.execute(
-            text("select gatekeeper_create_organization(:slug, :name)"),
-            {"slug": slug, "name": f"Org {label}"},
-        )
-        organization_id: uuid.UUID = result.scalar_one()
-    return organization_id
 
 
 async def make_user(organization_id: uuid.UUID, email: str) -> uuid.UUID:
@@ -31,9 +20,9 @@ async def make_user(organization_id: uuid.UUID, email: str) -> uuid.UUID:
 
 
 @pytest.mark.usefixtures("migrated_db")
-async def test_tenant_cannot_read_another_tenants_user() -> None:
-    org_a = await make_organization("tenant-a")
-    org_b = await make_organization("tenant-b")
+async def test_tenant_cannot_read_another_tenants_user(org_factory: OrgFactory) -> None:
+    org_a = await org_factory()
+    org_b = await org_factory()
     await make_user(org_a, "a@example.test")
     user_b = await make_user(org_b, "b@example.test")
 
@@ -43,8 +32,8 @@ async def test_tenant_cannot_read_another_tenants_user() -> None:
 
 
 @pytest.mark.usefixtures("migrated_db")
-async def test_session_without_a_tenant_sees_no_users() -> None:
-    org = await make_organization("no-tenant")
+async def test_session_without_a_tenant_sees_no_users(org_factory: OrgFactory) -> None:
+    org = await org_factory()
     await make_user(org, "someone@example.test")
 
     async with db.system_session() as session:

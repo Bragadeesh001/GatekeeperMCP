@@ -7,11 +7,15 @@ imported inside fixtures, never at the top of this file.
 
 import asyncio
 import os
+import secrets
 import socket
 import sys
 import threading
 import time
-from collections.abc import AsyncIterator, Callable, Iterator
+import uuid
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
+from dataclasses import dataclass
+from typing import Literal
 
 import httpx
 import pytest
@@ -20,10 +24,12 @@ import uvicorn
 from alembic import command
 from alembic.config import Config
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from sqlalchemy import Engine, create_engine
+from sqlalchemy import Engine, create_engine, text
 from starlette.types import ASGIApp
 
 SERVER_START_TIMEOUT_SECONDS = 10
+
+OrgFactory = Callable[[], Awaitable[uuid.UUID]]
 
 
 class StoreSettings(BaseSettings):
@@ -111,3 +117,108 @@ def serve_app() -> Iterator[Callable[[ASGIApp], str]]:
     for server, thread in running:
         server.should_exit = True
         thread.join(timeout=SERVER_START_TIMEOUT_SECONDS)
+
+
+@dataclass
+class CreatedUser:
+    id: uuid.UUID
+    email: str
+    password: str
+
+
+@pytest.fixture
+def org_factory() -> OrgFactory:
+    """Make a new organization with a unique slug and return its id. Tests never share rows."""
+
+    async def make_org() -> uuid.UUID:
+        from gatekeeper import db
+
+        slug = f"org-{uuid.uuid4().hex[:12]}"
+        async with db.system_session() as session:
+            result = await session.execute(
+                text("select gatekeeper_create_organization(:slug, :name)"),
+                {"slug": slug, "name": f"Test {slug}"},
+            )
+            organization_id: uuid.UUID = result.scalar_one()
+        return organization_id
+
+    return make_org
+
+
+@pytest.fixture
+def user_factory() -> Callable[[uuid.UUID, str], Awaitable[CreatedUser]]:
+    """Make a user with a given role in an organization. Returns the id, email and password."""
+
+    async def make_user(organization_id: uuid.UUID, role: str = "admin") -> CreatedUser:
+        from gatekeeper import auth, db
+
+        email = f"user-{uuid.uuid4().hex[:10]}@example.test"
+        password = secrets.token_urlsafe(16)
+        async with db.tenant_session(organization_id) as session:
+            user_id = await auth.create_user(session, organization_id, email, password, role)
+        return CreatedUser(id=user_id, email=email, password=password)
+
+    return make_user
+
+
+@pytest.fixture
+def agent_key_factory() -> Callable[..., Awaitable[str]]:
+    """Make an API key in an organization and return the plaintext key."""
+
+    async def make_key(
+        organization_id: uuid.UUID,
+        kind: Literal["agent", "wire", "data_plane"] = "agent",
+        scopes: Sequence[str] = (),
+    ) -> str:
+        from gatekeeper import auth, db
+
+        async with db.tenant_session(organization_id) as session:
+            created = await auth.create_api_key(
+                session,
+                organization_id,
+                f"test {kind} key",
+                kind,
+                scopes,
+                None,
+            )
+        return created.key
+
+    return make_key
+
+
+@pytest.fixture
+async def logged_in_client(
+    app_client: httpx.AsyncClient, user_factory: Callable[[uuid.UUID, str], Awaitable[CreatedUser]]
+) -> AsyncIterator[Callable[[uuid.UUID, str], Awaitable[httpx.AsyncClient]]]:
+    """Make a client already signed in with a user of the given role.
+
+    The csrf_token from sign-in is set as the client's default X-CSRF-Token header, so every
+    mutation carries it. A test that needs a missing token sends headers={"X-CSRF-Token": ""}.
+    """
+    from gatekeeper.main import app
+    from gatekeeper.models import Organization
+
+    clients: list[httpx.AsyncClient] = []
+
+    async def make_client(organization_id: uuid.UUID, role: str = "admin") -> httpx.AsyncClient:
+        from gatekeeper import db
+
+        user = await user_factory(organization_id, role)
+        async with db.tenant_session(organization_id) as session:
+            organization = await session.get(Organization, organization_id)
+        assert organization is not None
+
+        transport = httpx.ASGITransport(app=app)
+        client = httpx.AsyncClient(transport=transport, base_url="http://testserver")
+        clients.append(client)
+        response = await client.post(
+            "/api/v1/session",
+            json={"org_slug": organization.slug, "email": user.email, "password": user.password},
+        )
+        assert response.status_code == 200
+        client.headers["X-CSRF-Token"] = response.json()["csrf_token"]
+        return client
+
+    yield make_client
+    for client in clients:
+        await client.aclose()

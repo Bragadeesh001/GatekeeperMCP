@@ -17,6 +17,20 @@ Action = Literal["allow", "hold", "deny"]
 Role = Literal["admin", "reviewer", "read_only"]
 ActorType = Literal["agent", "user", "system", "data_plane"]
 KeyKind = Literal["agent", "wire", "data_plane"]
+DecisionReason = Literal[
+    "allowed",
+    "approved",
+    "approval_required",
+    "invalid_api_key",
+    "wrong_key_kind",
+    "tool_denied",
+    "rate_limited",
+    "step_limit",
+    "loop_detected",
+    "spend_cap",
+    "scrub_failed",
+    "control_plane_unavailable",
+]
 
 
 class ErrorBody(BaseModel):
@@ -194,3 +208,108 @@ class SessionUser(BaseModel):
     user_id: uuid.UUID
     organization_id: uuid.UUID
     role: Role
+
+
+class Upstream(Base):
+    __tablename__ = "upstreams"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    organization_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("organizations.id")
+    )
+    name: Mapped[str] = mapped_column(Text)
+    kind: Mapped[str] = mapped_column(Text)
+    endpoint: Mapped[str] = mapped_column(Text)
+    credential_env: Mapped[str | None] = mapped_column(Text)
+    config: Mapped[dict[str, Any]] = mapped_column(JSONB, server_default=text("'{}'"))
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+
+
+class ToolPolicy(Base):
+    __tablename__ = "tool_policies"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    organization_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("organizations.id")
+    )
+    upstream_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("upstreams.id"))
+    tool_pattern: Mapped[str] = mapped_column(Text)
+    risk: Mapped[str] = mapped_column(Text)
+    action: Mapped[str] = mapped_column(Text)
+    argument_rules: Mapped[dict[str, Any]] = mapped_column(JSONB, server_default=text("'{}'"))
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+
+
+class ApprovalTicket(Base):
+    __tablename__ = "approval_tickets"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    organization_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("organizations.id")
+    )
+    door: Mapped[str] = mapped_column(Text)
+    upstream: Mapped[str] = mapped_column(Text)
+    tool: Mapped[str] = mapped_column(Text)
+    scrubbed_arguments: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    args_hash: Mapped[str] = mapped_column(Text)
+    summary: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(Text, server_default=text("'pending'"))
+    requested_by_key_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("api_keys.id")
+    )
+    requested_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id")
+    )
+    decided_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id")
+    )
+    decided_at: Mapped[datetime | None] = mapped_column()
+    executed_at: Mapped[datetime | None] = mapped_column()
+    expires_at: Mapped[datetime] = mapped_column()
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+
+
+class UsageEvent(Base):
+    __tablename__ = "usage_events"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    organization_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("organizations.id")
+    )
+    api_key_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("api_keys.id"))
+    model: Mapped[str] = mapped_column(Text)
+    input_tokens: Mapped[int] = mapped_column(Integer)
+    output_tokens: Mapped[int] = mapped_column(Integer)
+    cost_usd: Mapped[Decimal] = mapped_column(Numeric(14, 6))
+    estimated: Mapped[bool] = mapped_column(Boolean)
+    request_id: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+
+
+class PolicyResult(BaseModel):
+    risk: Risk
+    action: Action
+    argument_rules: dict[str, Any] = {}
+    matched_pattern: str | None = None
+
+
+class Decision(BaseModel):
+    """The answer every door gets from pipeline.decide."""
+
+    action: Action
+    reason: DecisionReason
+    risk: Risk
+    http_status: int
+    organization_id: uuid.UUID | None = None
+    api_key_id: uuid.UUID | None = None
+    ticket_id: uuid.UUID | None = None
+    args_hash: str
+    scrubbed_arguments: dict[str, Any] = {}

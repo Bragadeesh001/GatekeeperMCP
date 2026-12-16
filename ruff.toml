@@ -1,0 +1,19 @@
+# All ruff settings live here (never in pyproject.toml): one author per file.
+line-length = 100
+target-version = "py314"
+# blueprints/ holds the build bundle, whose workspace/ mirrors this tree; it must never be linted.
+extend-exclude = ["blueprints", "migrations/versions", ".venv"]
+
+[lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "ASYNC", "S"]
+
+[lint.per-file-ignores]
+"tests/**" = ["S101", "S105", "S106", "S108", "S311", "S603"]
+"scripts/**" = ["S603", "S607"]
+# config.py holds documented local-development defaults (never production secrets); the Settings
+# validator rejects the example secret key when SESSION_COOKIE_SECURE is true.
+"gatekeeper/config.py" = ["S105"]
+
+[format]
+quote-style = "double"
+indent-style = "space"

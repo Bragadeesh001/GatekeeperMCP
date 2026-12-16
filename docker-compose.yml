@@ -1,0 +1,171 @@
+# Local services (no profile): postgres + redis, used by every gate from step 2 on.
+#   up:    docker compose up -d --wait postgres redis
+#   down:  docker compose down
+#   reset: docker compose down -v   (deletes pgdata; a human runs this, never a gate)
+# Profile "all":   gatekeeper (role all) behind Caddy (step 18).
+# Profile "split": control plane + Caddy on "cloud", data plane + its Redis on "customer".
+# Image tag: GATEKEEPER_IMAGE_TAG in .env (default "local", the tag step 18 builds).
+# Agent-facing ports (wire 6432, data-plane HTTP 8001) publish on AGENT_PUBLISH_HOST, default
+# 127.0.0.1; set it to 0.0.0.0 in .env only when agents on other machines must connect.
+name: gatekeeper
+
+services:
+  postgres:
+    image: postgres:18.7-alpine
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres_local_pw}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql
+      - ./scripts/initdb.sql:/docker-entrypoint-initdb.d/10-initdb.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d postgres"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    networks: [cloud, customer]
+
+  redis:
+    image: redis:8.12.2-alpine
+    ports:
+      - "127.0.0.1:6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    networks: [cloud]
+
+  gatekeeper:
+    profiles: [all]
+    build: .
+    image: gatekeeper:${GATEKEEPER_IMAGE_TAG:-local}
+    env_file: .env
+    environment:
+      GATEKEEPER_ROLE: all
+      WIRE_HOST: 0.0.0.0
+      DATABASE_URL: postgresql+psycopg://gatekeeper_app:app_local_pw@postgres:5432/gatekeeper
+      MIGRATION_DATABASE_URL: postgresql+psycopg://gatekeeper_owner:owner_local_pw@postgres:5432/gatekeeper
+      REDIS_URL: redis://redis:6379/0
+      DEMO_TARGET_RO_DSN: postgresql://target_ro:target_ro_local_pw@postgres:5432/demo_target
+      DEMO_TARGET_RW_DSN: postgresql://target_rw:target_rw_local_pw@postgres:5432/demo_target
+    ports:
+      # HTTP only on loopback: the public entry is Caddy on 80/443.
+      - "127.0.0.1:8000:8000"
+      - "${AGENT_PUBLISH_HOST:-127.0.0.1}:6432:6432"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=3).status == 200 else 1)"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    networks:
+      cloud:
+        # Caddy proxies to "control:8000" in both profiles; here that name is this service.
+        aliases: [control]
+      customer:
+
+  control:
+    profiles: [split]
+    image: gatekeeper:${GATEKEEPER_IMAGE_TAG:-local}
+    env_file: .env
+    environment:
+      GATEKEEPER_ROLE: control
+      DATABASE_URL: postgresql+psycopg://gatekeeper_app:app_local_pw@postgres:5432/gatekeeper
+      MIGRATION_DATABASE_URL: postgresql+psycopg://gatekeeper_owner:owner_local_pw@postgres:5432/gatekeeper
+      REDIS_URL: redis://redis:6379/0
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks: [cloud]
+
+  caddy:
+    profiles: [all, split]
+    image: caddy:2.11.9-alpine
+    environment:
+      GATEKEEPER_DOMAIN: ${GATEKEEPER_DOMAIN:-localhost}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+    networks: [cloud, customer]
+
+  data-redis:
+    profiles: [split]
+    image: redis:8.12.2-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    networks: [customer]
+
+  data:
+    profiles: [split]
+    image: gatekeeper:${GATEKEEPER_IMAGE_TAG:-local}
+    # No env_file: the data plane gets only what role "data" reads, so control-plane secrets
+    # (database URLs, session and OIDC settings, seed password) never enter it. Values come from
+    # .env through Compose interpolation; every reference has a default so `config` never fails.
+    # DATA_PLANE_TOKEN: after `docker compose --profile split run --rm control alembic upgrade head`,
+    # run `docker compose --profile split run --rm control python -m scripts.seed --new-key data_plane`
+    # and paste the printed key into .env. Role "data" refuses to start while it is blank.
+    # BUILD_SHA is deliberately absent: the image ENV sets it from the build arg.
+    environment:
+      GATEKEEPER_ROLE: data
+      # Settings requires a secret key in every role (min 32 chars); the data role never signs cookies.
+      # It gets its own DATA_PLANE_SECRET_KEY so the control plane's cookie key never enters it;
+      # left unset, the container fails fast at Settings validation.
+      GATEKEEPER_SECRET_KEY: ${DATA_PLANE_SECRET_KEY:-}
+      CONTROL_PLANE_URL: http://caddy:8080
+      DATA_PLANE_TOKEN: ${DATA_PLANE_TOKEN:-}
+      REDIS_URL: redis://data-redis:6379/0
+      POLICY_CACHE_TTL_SECONDS: ${POLICY_CACHE_TTL_SECONDS:-60}
+      AUDIT_FLUSH_INTERVAL_SECONDS: ${AUDIT_FLUSH_INTERVAL_SECONDS:-5}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      LOG_JSON: ${LOG_JSON:-false}
+      ERROR_REPORT_WEBHOOK_URL: ${ERROR_REPORT_WEBHOOK_URL:-}
+      MCP_HOLD_SECONDS: ${MCP_HOLD_SECONDS:-30}
+      MCP_ALLOWED_ORIGINS: ${MCP_ALLOWED_ORIGINS:-}
+      REST_HOLD_TIMEOUT_SECONDS: ${REST_HOLD_TIMEOUT_SECONDS:-120}
+      WIRE_HOST: 0.0.0.0
+      WIRE_PORT: ${WIRE_PORT:-6432}
+      WIRE_HOLD_TIMEOUT_SECONDS: ${WIRE_HOLD_TIMEOUT_SECONDS:-300}
+      WIRE_TLS_CERT_FILE: ${WIRE_TLS_CERT_FILE:-}
+      WIRE_TLS_KEY_FILE: ${WIRE_TLS_KEY_FILE:-}
+      WIRE_REQUIRE_TLS: ${WIRE_REQUIRE_TLS:-false}
+      SCRUB_FAIL_CLOSED: ${SCRUB_FAIL_CLOSED:-false}
+      SCRUB_MAPPING_TTL_SECONDS: ${SCRUB_MAPPING_TTL_SECONDS:-900}
+      GEMINI_BASE_URL: ${GEMINI_BASE_URL:-}
+      GEMINI_DEFAULT_MODEL: ${GEMINI_DEFAULT_MODEL:-}
+      PRICES_CHECKED_ON: ${PRICES_CHECKED_ON:-}
+      # Upstream credentials, read by env-var NAME (upstreams.credential_env / *_dsn_env).
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GITHUB_PERSONAL_ACCESS_TOKEN: ${GITHUB_PERSONAL_ACCESS_TOKEN:-}
+      DEMO_TARGET_RO_DSN: postgresql://target_ro:target_ro_local_pw@postgres:5432/demo_target
+      DEMO_TARGET_RW_DSN: postgresql://target_rw:target_rw_local_pw@postgres:5432/demo_target
+    ports:
+      - "${AGENT_PUBLISH_HOST:-127.0.0.1}:8001:8000"
+      - "${AGENT_PUBLISH_HOST:-127.0.0.1}:6432:6432"
+    depends_on:
+      data-redis:
+        condition: service_healthy
+      caddy:
+        condition: service_started
+    networks: [customer]
+
+volumes:
+  pgdata:
+  caddy_data:
+
+networks:
+  cloud:
+  customer:

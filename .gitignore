@@ -1,0 +1,26 @@
+# Python and tooling caches
+.venv/
+__pycache__/
+*.pyc
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.coverage
+dist/
+build/
+
+# Secrets: .env and any variant, except the committed example
+.env
+.env.*
+!.env.example
+
+# The build plan and the builder's own instructions stay local: the repository is public and
+# holds only what the project needs.
+blueprints/
+CLAUDE.md
+AGENTS.md
+.claude/
+
+# Key material (wire TLS files live outside the repo)
+*.pem
+*.key

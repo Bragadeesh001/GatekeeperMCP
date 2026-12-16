@@ -1,0 +1,17 @@
+# "control" is the control-plane service in profile split and a network alias of the gatekeeper
+# service in profile all, so one file serves both.
+{$GATEKEEPER_DOMAIN:localhost} {
+	header Strict-Transport-Security "max-age=31536000"
+	reverse_proxy control:8000
+}
+
+# Internal plain listener for the data plane on the shared compose network only; never published.
+# Only the plane API passes; everything else (UI, /api/v1, /health) is 404 here.
+:8080 {
+	handle /plane/v1/* {
+		reverse_proxy control:8000
+	}
+	handle {
+		respond 404
+	}
+}

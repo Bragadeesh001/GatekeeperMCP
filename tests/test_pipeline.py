@@ -91,7 +91,7 @@ async def test_tool_with_no_rule_is_a_write_and_is_held(
     assert decision.action == "hold"
     assert decision.risk == "write"
     assert decision.reason == "approval_required"
-    assert decision.ticket_id is None
+    assert decision.ticket_id is not None
 
 
 @pytest.mark.usefixtures("migrated_db")

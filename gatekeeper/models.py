@@ -17,6 +17,7 @@ Action = Literal["allow", "hold", "deny"]
 Role = Literal["admin", "reviewer", "read_only"]
 ActorType = Literal["agent", "user", "system", "data_plane"]
 KeyKind = Literal["agent", "wire", "data_plane"]
+TicketStatus = Literal["pending", "approved", "rejected", "expired", "executed"]
 DecisionReason = Literal[
     "allowed",
     "approved",
@@ -292,6 +293,31 @@ class UsageEvent(Base):
     estimated: Mapped[bool] = mapped_column(Boolean)
     request_id: Mapped[str] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+
+
+class TicketOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    door: Door
+    upstream: str
+    tool: str
+    scrubbed_arguments: dict[str, Any]
+    args_hash: str
+    summary: str
+    status: TicketStatus
+    requested_by_key_id: uuid.UUID
+    requested_by_user_id: uuid.UUID | None
+    decided_by_user_id: uuid.UUID | None
+    decided_at: datetime | None
+    executed_at: datetime | None
+    expires_at: datetime
+    created_at: datetime
+
+
+class TicketPage(BaseModel):
+    items: list[TicketOut]
+    next_cursor: str | None
 
 
 class PolicyResult(BaseModel):

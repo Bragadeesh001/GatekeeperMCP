@@ -1,7 +1,7 @@
 """The one function every door calls to learn what to do with an agent's call.
 
-Stage order, as built so far: authenticate, key kind, limits (rate, steps, loop), policy, spend,
-decision, audit. Later steps add the open-ticket check and scrubbing.
+Stage order, as built so far: authenticate, key kind, claim an approved ticket, limits (rate,
+steps, loop), policy, spend, ticket for a hold, decision, audit. Scrubbing comes in a later step.
 """
 
 import hashlib
@@ -11,7 +11,7 @@ from typing import Any
 
 import structlog
 
-from gatekeeper import audit, auth, db, limits, policy
+from gatekeeper import approvals, audit, auth, db, limits, policy
 from gatekeeper.models import (
     Action,
     AuditEventIn,
@@ -30,6 +30,7 @@ STATUS_FORBIDDEN = 403
 STATUS_LOOP_DETECTED = 409
 STATUS_TOO_MANY_REQUESTS = 429
 MICRO_USD_PER_USD = 1_000_000
+SUMMARY_MAX_CHARS = 2000
 MILLISECONDS_PER_SECOND = 1000
 
 log = structlog.get_logger()
@@ -80,16 +81,33 @@ async def decide(
         if organization is None:
             raise RuntimeError("organization of an authenticated key is missing")
 
+        # A reviewer-approved call is let through once, before any limit. It was counted when it
+        # was first held. While a ticket for the call is open, retries do not count as steps or
+        # loops, or an agent waiting on a reviewer would trip its own limits.
+        claimed_ticket_id = None
+        open_ticket = False
+        if key.kind == expected_kind:
+            claimed_ticket_id = await approvals.claim_approved(
+                session, key.organization_id, upstream, tool, args_hash, key.key_id, request_id
+            )
+            if claimed_ticket_id is None:
+                open_ticket = await approvals.has_open_ticket(session, upstream, tool, args_hash)
+
+        ticket_id = claimed_ticket_id
         risk: Risk = "write"
         reason: DecisionReason
         action: Action
         if key.kind != expected_kind:
             action, reason, http_status = "deny", "wrong_key_kind", STATUS_FORBIDDEN
+        elif claimed_ticket_id is not None:
+            action, reason, http_status = "allow", "approved", STATUS_ALLOWED
         elif not await limits.check_rate(key.key_id, organization.rate_limit_per_minute):
             action, reason, http_status = "deny", "rate_limited", STATUS_TOO_MANY_REQUESTS
-        elif not await limits.count_step(key.organization_id, run, organization.max_calls_per_run):
+        elif not open_ticket and not await limits.count_step(
+            key.organization_id, run, organization.max_calls_per_run
+        ):
             action, reason, http_status = "deny", "step_limit", STATUS_TOO_MANY_REQUESTS
-        elif await limits.check_loop(
+        elif not open_ticket and await limits.check_loop(
             key.organization_id, run, call_hash, organization.loop_threshold
         ):
             action, reason, http_status = "deny", "loop_detected", STATUS_LOOP_DETECTED
@@ -115,6 +133,24 @@ async def decide(
                 ):
                     action, reason, http_status = "deny", "spend_cap", STATUS_PAYMENT_REQUIRED
 
+            if action == "hold":
+                # Until scrubbing exists (step 14) nothing from the call is stored in the ticket.
+                scrubbed_arguments: dict[str, Any] = {}
+                summary = f"{door} {upstream}.{tool} {audit.canonical_json(scrubbed_arguments)}"
+                ticket_id = await approvals.create_or_reuse(
+                    session,
+                    key.organization_id,
+                    door,
+                    upstream,
+                    tool,
+                    scrubbed_arguments,
+                    args_hash,
+                    summary[:SUMMARY_MAX_CHARS],
+                    key.key_id,
+                    request_id,
+                    organization.ticket_ttl_hours,
+                )
+
         decision = Decision(
             action=action,
             reason=reason,
@@ -122,6 +158,7 @@ async def decide(
             http_status=http_status,
             organization_id=key.organization_id,
             api_key_id=key.key_id,
+            ticket_id=ticket_id,
             args_hash=args_hash,
         )
         await audit.append(
@@ -139,7 +176,7 @@ async def decide(
                     "reason": reason,
                     "risk": risk,
                     "args_hash": args_hash,
-                    "ticket_id": None,
+                    "ticket_id": str(ticket_id) if ticket_id is not None else None,
                     # Filled in by the scrubbing step. Until then nothing from the call is stored.
                     "scrubbed_arguments": {},
                 },

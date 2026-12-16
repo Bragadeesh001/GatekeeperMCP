@@ -1,8 +1,10 @@
 """App composition only. Routers for the enabled doors are added here by later steps."""
 
+import asyncio
 import re
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 
 import structlog
 from fastapi import FastAPI, Request, Response
@@ -11,7 +13,7 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import text
 from starlette.middleware.sessions import SessionMiddleware
 
-from gatekeeper import auth, db
+from gatekeeper import approvals, auth, db
 from gatekeeper.config import configure_logging, settings
 from gatekeeper.models import ApiError, error_response
 
@@ -22,7 +24,19 @@ log = structlog.get_logger()
 
 def create_app(role: str) -> FastAPI:
     configure_logging()
-    app = FastAPI(title="GatekeeperMCP")
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        sweeper = None
+        if role in ("all", "control"):
+            sweeper = asyncio.create_task(approvals.run_expiry_sweeper())
+        yield
+        if sweeper is not None:
+            sweeper.cancel()
+            # Wait for the cancel to finish so the task never outlives the app.
+            await asyncio.gather(sweeper, return_exceptions=True)
+
+    app = FastAPI(title="GatekeeperMCP", lifespan=lifespan)
     app.state.role = role
 
     @app.middleware("http")
@@ -50,6 +64,7 @@ def create_app(role: str) -> FastAPI:
             https_only=settings.session_cookie_secure,
         )
         app.include_router(auth.router)
+        app.include_router(approvals.router)
 
     @app.exception_handler(ApiError)
     async def handle_api_error(request: Request, exc: ApiError) -> JSONResponse:

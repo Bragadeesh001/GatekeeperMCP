@@ -8,7 +8,9 @@ import structlog
 from fastapi import FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from sqlalchemy import text
 
+from gatekeeper import db
 from gatekeeper.config import configure_logging, settings
 from gatekeeper.models import error_response
 
@@ -59,6 +61,29 @@ def create_app(role: str) -> FastAPI:
     @app.get("/health")
     async def health() -> dict[str, str]:
         return {"status": "ok", "build_sha": settings.build_sha}
+
+    @app.get("/ready")
+    async def ready() -> JSONResponse:
+        # Unlike /health, this proves the app can reach its stores.
+        database = "ok"
+        redis_state = "ok"
+        try:
+            async with db.system_session() as session:
+                await session.execute(text("select 1"))
+        except Exception as exc:
+            database = "error"
+            log.error("readiness check failed", part="database", error=str(exc))
+        try:
+            await db.redis_client.ping()
+        except Exception as exc:
+            redis_state = "error"
+            log.error("readiness check failed", part="redis", error=str(exc))
+
+        if database == "ok" and redis_state == "ok":
+            return JSONResponse({"status": "ready", "database": database, "redis": redis_state})
+        return JSONResponse(
+            {"status": "not_ready", "database": database, "redis": redis_state}, status_code=503
+        )
 
     return app
 

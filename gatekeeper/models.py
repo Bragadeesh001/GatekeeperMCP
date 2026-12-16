@@ -3,18 +3,19 @@
 import uuid
 from datetime import datetime
 from decimal import Decimal
-from typing import Literal
+from typing import Any, Literal
 
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
-from sqlalchemy import ARRAY, Boolean, ForeignKey, Integer, Numeric, Text, func, text
-from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy import ARRAY, BigInteger, Boolean, ForeignKey, Integer, Numeric, Text, func, text
+from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 Door = Literal["mcp", "llm", "rest", "wire"]
 Risk = Literal["read", "write", "destructive"]
 Action = Literal["allow", "hold", "deny"]
 Role = Literal["admin", "reviewer", "read_only"]
+ActorType = Literal["agent", "user", "system", "data_plane"]
 
 
 class ErrorBody(BaseModel):
@@ -91,3 +92,45 @@ class ApiKey(Base):
     created_at: Mapped[datetime] = mapped_column(server_default=func.now())
     last_used_at: Mapped[datetime | None] = mapped_column()
     revoked_at: Mapped[datetime | None] = mapped_column()
+
+
+class AuditEvent(Base):
+    __tablename__ = "audit_events"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    organization_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("organizations.id")
+    )
+    seq: Mapped[int] = mapped_column(BigInteger)
+    occurred_at: Mapped[datetime] = mapped_column()
+    actor_type: Mapped[str] = mapped_column(Text)
+    actor_id: Mapped[str] = mapped_column(Text)
+    action: Mapped[str] = mapped_column(Text)
+    door: Mapped[str | None] = mapped_column(Text)
+    target: Mapped[str] = mapped_column(Text)
+    decision: Mapped[str | None] = mapped_column(Text)
+    request_id: Mapped[str] = mapped_column(Text)
+    # The column is called "metadata", but that name is reserved on SQLAlchemy models.
+    event_metadata: Mapped[dict[str, Any]] = mapped_column("metadata", JSONB)
+    prev_hash: Mapped[str] = mapped_column(Text)
+    hash: Mapped[str] = mapped_column(Text)
+
+
+class AuditEventIn(BaseModel):
+    """What a caller supplies. The sequence number, time and hashes are set by audit.append."""
+
+    organization_id: uuid.UUID
+    actor_type: ActorType
+    actor_id: str
+    action: str
+    door: Door | None = None
+    target: str
+    decision: str | None = None
+    request_id: str
+    metadata: dict[str, Any] = {}
+
+
+class ChainResult(BaseModel):
+    ok: bool
+    checked: int
+    broken_seq: int | None = None

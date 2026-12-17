@@ -40,6 +40,7 @@ KEY_PREFIX_HEX_BYTES = 4
 KEY_SECRET_BYTES = 32
 LAST_USED_UPDATE_SECONDS = 60
 SAFE_METHODS = ("GET", "HEAD", "OPTIONS")
+FORM_CONTENT_TYPES = ("application/x-www-form-urlencoded", "multipart/form-data")
 LOGIN_FAILED_MESSAGE = "The email, password or organization is wrong."
 
 log = structlog.get_logger()
@@ -197,9 +198,16 @@ def new_csrf_token() -> str:
     return secrets.token_urlsafe(KEY_SECRET_BYTES)
 
 
-def check_csrf(request: Request) -> None:
-    """A state-changing request must send back the token the session was given at sign-in."""
+async def check_csrf(request: Request) -> None:
+    """A state-changing request must send back the token the session was given at sign-in.
+
+    The token comes in the X-CSRF-Token header, or in the csrf_token field of an HTML form.
+    """
     sent = request.headers.get("X-CSRF-Token", "")
+    content_type = request.headers.get("Content-Type", "")
+    if not sent and content_type.startswith(FORM_CONTENT_TYPES):
+        form = await request.form()
+        sent = str(form.get("csrf_token", ""))
     expected = request.session.get("csrf_token", "")
     if not expected or not hmac.compare_digest(sent.encode("utf-8"), expected.encode("utf-8")):
         raise ApiError(
@@ -216,7 +224,7 @@ async def require_user(request: Request) -> SessionUser:
         raise ApiError("unauthenticated", "Sign in first with POST /api/v1/session.", 401)
     # The CSRF check comes before any role check, so `forbidden` always means a valid token.
     if request.method not in SAFE_METHODS:
-        check_csrf(request)
+        await check_csrf(request)
 
     organization_id = uuid.UUID(session_data["organization_id"])
     async with db.tenant_session(organization_id) as session:

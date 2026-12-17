@@ -29,7 +29,6 @@ STATUS_PAYMENT_REQUIRED = 402
 STATUS_FORBIDDEN = 403
 STATUS_LOOP_DETECTED = 409
 STATUS_TOO_MANY_REQUESTS = 429
-MICRO_USD_PER_USD = 1_000_000
 SUMMARY_MAX_CHARS = 2000
 MILLISECONDS_PER_SECOND = 1000
 
@@ -138,7 +137,7 @@ async def decide(
 
             # Money is booked last, so a call the policy already refused never costs anything.
             if action != "deny" and estimated_cost_micro_usd > 0:
-                cap_micro_usd = int(organization.daily_usd_cap * MICRO_USD_PER_USD)
+                cap_micro_usd = int(organization.daily_usd_cap * limits.MICRO_USD_PER_USD)
                 today = datetime.now(UTC).date()
                 if not await limits.reserve_spend(
                     key.organization_id, estimated_cost_micro_usd, cap_micro_usd, today

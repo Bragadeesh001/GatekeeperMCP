@@ -1,0 +1,349 @@
+{% macro chip(status) %}<span class="chip chip-{{ status }}">{{ status }}</span>{% endmacro %}
+
+{% macro ticket_row(ticket, csrf_token, view, can_decide, is_selected) %}
+<tr id="ticket-{{ ticket.id }}" data-ticket="{{ ticket.id }}"{% if is_selected %} aria-selected="true"{% endif %}>
+  <td>{{ chip(ticket.status) }}</td>
+  <td class="mono"><a href="/ui/tickets/{{ ticket.id }}">{{ ticket.upstream }}.{{ ticket.tool }}</a></td>
+  <td>{{ ticket.summary | truncate(90) }}</td>
+  <td>{{ ticket.created_at | age }}</td>
+  <td class="actions">
+    {% if can_decide and ticket.status == "pending" %}
+    <form method="post" action="/ui/tickets/{{ ticket.id }}/approve" hx-post="/ui/tickets/{{ ticket.id }}/approve" hx-target="closest tr" hx-swap="outerHTML">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="view" value="{{ view }}">
+      <button type="submit" class="btn btn-primary" data-shortcut="a">Approve</button>
+    </form>
+    <form method="post" action="/ui/tickets/{{ ticket.id }}/reject" hx-post="/ui/tickets/{{ ticket.id }}/reject" hx-target="closest tr" hx-swap="outerHTML">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="view" value="{{ view }}">
+      <button type="submit" class="btn btn-danger" data-shortcut="r">Reject</button>
+    </form>
+    {% endif %}
+  </td>
+</tr>
+{% endmacro %}
+
+{% macro queue_table(tickets, csrf_token, view, can_decide, selected) %}
+<table id="queue">
+  <caption class="visually-hidden">Approval tickets</caption>
+  <thead><tr><th scope="col">Status</th><th scope="col">Tool</th><th scope="col">Summary</th><th scope="col">Age</th><th scope="col">Decision</th></tr></thead>
+  <tbody>
+    {% for ticket in tickets %}
+    {{ ticket_row(ticket, csrf_token, view, can_decide, loop.index0 == selected) }}
+    {% else %}
+    <tr><td colspan="5" class="muted">{% if view == "pending" %}No pending tickets. Held agent calls appear here within 10 seconds.{% else %}No tickets match.{% endif %}</td></tr>
+    {% endfor %}
+  </tbody>
+</table>
+{% endmacro %}
+
+{% macro field_error(message) %}{% if message %}<p class="field-error" id="form-error" role="alert">{{ message }}</p>{% endif %}{% endmacro %}
+
+{% if partial == "row" %}
+{% if show_row %}{{ ticket_row(ticket, csrf_token, view, can_decide, false) }}{% endif %}
+<div id="status" role="status" aria-live="polite" hx-swap-oob="true">{{ message }}</div>
+{% elif partial == "table" %}
+{{ queue_table(tickets, csrf_token, view, can_decide, selected) }}
+{% else %}
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="htmx-config" content='{"responseHandling":[{"code":"204","swap":false},{"code":"[23]..","swap":true},{"code":"[45]..","swap":true,"error":true}]}'>
+<title>GatekeeperMCP</title>
+<style>
+:root {
+  --bg: #0e1116;
+  --panel: #151a21;
+  --raised: #1b222b;
+  --border: #262d38;
+  --control-border: #6b7686;
+  --text: #d6dbe3;
+  --muted: #8b95a5;
+  --accent: #4aa3ff;
+  --primary-fg: #0e1116;
+  --danger: #ff5d5d;
+  --warning: #e8b04a;
+  --success: #4cc38a;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 13px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+a { color: var(--accent); }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+h1 { font-size: 16px; font-weight: 600; margin: 0 0 16px; }
+h2 { font-size: 13px; font-weight: 600; margin: 24px 0 8px; }
+.mono, pre, code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+.muted { color: var(--muted); }
+.visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+.skip-link { position: absolute; left: 8px; top: -40px; background: var(--raised); color: var(--text); padding: 4px 8px; border-radius: 4px; }
+.skip-link:focus { top: 8px; }
+header { background: var(--raised); border-bottom: 1px solid var(--border); padding: 8px 16px; display: flex; flex-wrap: wrap; gap: 16px; align-items: center; }
+header .brand { font-weight: 600; }
+header nav { display: flex; flex-wrap: wrap; gap: 12px; flex: 1; }
+header form { margin: 0; }
+main { max-width: 1440px; margin: 0 auto; padding: 24px 16px; }
+.scroll { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; background: var(--panel); }
+th, td { height: 28px; padding: 4px 8px; text-align: left; vertical-align: middle; border-bottom: 1px solid var(--border); }
+th { font-size: 13px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.02em; color: var(--muted); }
+tbody tr:hover, tr[aria-selected="true"] { background: var(--raised); }
+tr[aria-selected="true"] td:first-child { border-left: 2px solid var(--accent); }
+.htmx-request { opacity: 0.6; }
+.actions form { display: inline-block; margin: 0 4px 0 0; }
+.chip { display: inline-block; padding: 0 8px; border: 1px solid var(--control-border); border-radius: 4px; font-size: 12px; }
+.chip-pending, .chip-expired { color: var(--warning); border-color: var(--warning); }
+.chip-approved, .chip-executed, .chip-intact { color: var(--success); border-color: var(--success); }
+.chip-rejected, .chip-broken, .chip-revoked { color: var(--danger); border-color: var(--danger); }
+label { display: block; margin-bottom: 4px; color: var(--muted); }
+input[type="text"], input[type="email"], input[type="password"], input[type="search"], select { background: var(--panel); color: var(--text); border: 1px solid var(--control-border); border-radius: 4px; padding: 4px 8px; height: 28px; font: inherit; }
+.btn { background: var(--panel); color: var(--text); border: 1px solid var(--control-border); border-radius: 4px; padding: 0 12px; height: 28px; font: inherit; cursor: pointer; }
+.btn-primary { background: var(--accent); color: var(--primary-fg); border-color: var(--accent); }
+.btn-danger { color: var(--danger); border-color: var(--danger); }
+.form-row { display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end; margin-bottom: 12px; }
+.panel { background: var(--panel); border: 1px solid var(--border); border-radius: 4px; padding: 12px; margin-bottom: 16px; }
+.field-error { color: var(--danger); margin: 0 0 12px; }
+.danger-text { color: var(--danger); }
+.new-key { border: 1px solid var(--success); border-radius: 4px; padding: 12px; margin-bottom: 16px; }
+dl { display: grid; grid-template-columns: 160px 1fr; gap: 4px 16px; margin: 0 0 16px; }
+dt { color: var(--muted); }
+dd { margin: 0; overflow-wrap: anywhere; }
+pre { background: var(--panel); border: 1px solid var(--border); border-radius: 4px; padding: 12px; overflow-x: auto; }
+#status { min-height: 20px; margin-bottom: 8px; color: var(--muted); }
+@media (max-width: 720px) {
+  header { display: block; }
+  header nav { margin: 8px 0; }
+  dl { grid-template-columns: 1fr; }
+}
+</style>
+<script src="/static/htmx.min.js" defer></script>
+<script src="/static/app.js" defer></script>
+</head>
+<body hx-headers='{"X-CSRF-Token": "{{ csrf_token }}"}'>
+<a class="skip-link" href="#main">Skip to content</a>
+<header>
+  <span class="brand">GatekeeperMCP{% if organization_name %} / {{ organization_name }}{% endif %}</span>
+  {% if user %}
+  <nav aria-label="Main">
+    <a href="/ui/queue">Queue</a>
+    <a href="/ui/audit">Audit</a>
+    <a href="/ui/keys">Keys</a>
+    <a href="/ui/policies">Policies</a>
+    <a href="/ui/usage">Usage</a>
+    {% if user.role == "admin" %}<a href="/ui/users">Users</a>{% endif %}
+  </nav>
+  <form method="post" action="/ui/logout">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <button type="submit" class="btn">Sign out ({{ user.role }})</button>
+  </form>
+  {% endif %}
+</header>
+<main id="main">
+<div id="status" role="status" aria-live="polite"></div>
+
+{% if screen == "login" %}
+<h1>Sign in</h1>
+<form method="post" action="/ui/login" class="panel">
+  {{ field_error(error) }}
+  <div class="form-row">
+    <div><label for="org_slug">Organization</label><input type="text" id="org_slug" name="org_slug" value="{{ org_slug | default('') }}" required autocomplete="organization"></div>
+    <div><label for="email">Email</label><input type="email" id="email" name="email" required autocomplete="username"></div>
+    <div><label for="password">Password</label><input type="password" id="password" name="password" required autocomplete="current-password"></div>
+    <button type="submit" class="btn btn-primary">Sign in</button>
+  </div>
+  {% if oidc_enabled %}<a href="/auth/oidc/login">Sign in with SSO</a>{% endif %}
+</form>
+
+{% elif screen == "error" %}
+<h1>Something went wrong</h1>
+<p>{{ message }}</p>
+<p><a href="/ui/queue">Back to the queue</a></p>
+
+{% elif screen == "queue" %}
+<h1>Approval queue</h1>
+<form method="get" action="/ui/queue" class="form-row">
+  <div><label for="search">Search tickets</label><input type="search" id="search" name="q" value="{{ q }}"></div>
+  <div><label for="status-filter">Status</label>
+    <select id="status-filter" name="status">
+      {% for option in filters %}<option value="{{ option }}"{% if option == view %} selected{% endif %}>{{ option }}</option>{% endfor %}
+    </select>
+  </div>
+  <button type="submit" class="btn">Filter</button>
+</form>
+<div id="queue-wrap" class="scroll" hx-get="{{ queue_url }}" hx-trigger="every 10s" hx-swap="innerHTML">
+  {{ queue_table(tickets, csrf_token, view, can_decide, selected) }}
+</div>
+
+{% elif screen == "ticket" %}
+<h1>Ticket {{ ticket.upstream }}.{{ ticket.tool }}</h1>
+<dl>
+  <dt>Status</dt><dd>{{ chip(ticket.status) }}</dd>
+  <dt>Summary</dt><dd>{{ ticket.summary }}</dd>
+  <dt>Door</dt><dd>{{ ticket.door }}</dd>
+  <dt>Arguments hash</dt><dd class="mono">{{ ticket.args_hash }}</dd>
+  <dt>Requested by key</dt><dd class="mono">{% if requester %}{{ requester.prefix }} ({{ requester.label }}){% else %}unknown{% endif %}</dd>
+  <dt>Created</dt><dd>{{ ticket.created_at.strftime("%Y-%m-%d %H:%M:%S") }} UTC</dd>
+  <dt>Expires</dt><dd>{{ ticket.expires_at.strftime("%Y-%m-%d %H:%M:%S") }} UTC</dd>
+</dl>
+<h2>Scrubbed arguments</h2>
+<pre class="mono">{{ ticket.scrubbed_arguments | tojson(indent=2) }}</pre>
+{% if can_decide and ticket.status == "pending" %}
+<div class="form-row">
+  <form method="post" action="/ui/tickets/{{ ticket.id }}/approve"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button type="submit" class="btn btn-primary">Approve</button></form>
+  <form method="post" action="/ui/tickets/{{ ticket.id }}/reject"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button type="submit" class="btn btn-danger">Reject</button></form>
+</div>
+{% endif %}
+<h2>History</h2>
+<div class="scroll"><table>
+  <thead><tr><th scope="col">Seq</th><th scope="col">Time (UTC)</th><th scope="col">Action</th><th scope="col">Actor</th><th scope="col">Decision</th></tr></thead>
+  <tbody>
+    {% for event in history %}
+    <tr><td class="mono">{{ event.seq }}</td><td>{{ event.occurred_at.strftime("%Y-%m-%d %H:%M:%S") }}</td><td>{{ event.action }}</td><td class="mono">{{ event.actor_type }} {{ event.actor_id }}</td><td>{{ event.decision or "" }}</td></tr>
+    {% else %}
+    <tr><td colspan="5" class="muted">No audit events for this ticket.</td></tr>
+    {% endfor %}
+  </tbody>
+</table></div>
+
+{% elif screen == "audit" %}
+<h1>Audit log</h1>
+<p>
+  {% if chain.ok %}<span class="chip chip-intact">intact</span> <span class="muted">{{ chain.checked }} events verified</span>
+  {% else %}<span class="chip chip-broken">broken</span> <span class="danger-text">Chain broken at seq {{ chain.broken_seq }}</span>{% endif %}
+</p>
+<div class="scroll"><table>
+  <thead><tr><th scope="col">Seq</th><th scope="col">Time (UTC)</th><th scope="col">Action</th><th scope="col">Actor</th><th scope="col">Target</th><th scope="col">Decision</th></tr></thead>
+  <tbody>
+    {% for event in events %}
+    <tr><td class="mono">{{ event.seq }}</td><td>{{ event.occurred_at.strftime("%Y-%m-%d %H:%M:%S") }}</td><td>{{ event.action }}</td><td class="mono">{{ event.actor_type }} {{ event.actor_id }}</td><td class="mono">{{ event.target }}</td><td>{{ event.decision or "" }}</td></tr>
+    {% else %}
+    <tr><td colspan="6" class="muted">No audit events yet.</td></tr>
+    {% endfor %}
+  </tbody>
+</table></div>
+
+{% elif screen == "keys" %}
+<h1>API keys</h1>
+{% if new_key %}
+<div class="new-key" role="alert">
+  <p>Copy this key now. It is shown once and cannot be shown again.</p>
+  <code class="mono" id="new-key">{{ new_key }}</code>
+</div>
+{% endif %}
+<div class="scroll"><table>
+  <thead><tr><th scope="col">Prefix</th><th scope="col">Label</th><th scope="col">Kind</th><th scope="col">Scopes</th><th scope="col">Last used</th><th scope="col">State</th><th scope="col">Action</th></tr></thead>
+  <tbody>
+    {% for key in keys %}
+    <tr>
+      <td class="mono">{{ key.prefix }}</td><td>{{ key.label }}</td><td>{{ key.kind }}</td><td class="mono">{{ key.scopes | join(", ") }}</td>
+      <td>{% if key.last_used_at %}{{ key.last_used_at | age }} ago{% else %}never{% endif %}</td>
+      <td>{% if key.revoked_at %}<span class="chip chip-revoked">revoked</span>{% else %}<span class="chip chip-approved">active</span>{% endif %}</td>
+      <td>{% if user.role == "admin" and not key.revoked_at %}<form method="post" action="/ui/keys/{{ key.id }}/revoke"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button type="submit" class="btn btn-danger">Revoke</button></form>{% endif %}</td>
+    </tr>
+    {% else %}
+    <tr><td colspan="7" class="muted">No keys yet. Create one below.</td></tr>
+    {% endfor %}
+  </tbody>
+</table></div>
+{% if user.role == "admin" %}
+<h2>Create a key</h2>
+<form method="post" action="/ui/keys" class="panel">
+  {{ field_error(error) }}
+  <div class="form-row">
+    <div><label for="key-label">Label</label><input type="text" id="key-label" name="label" required maxlength="100"></div>
+    <div><label for="key-kind">Kind</label><select id="key-kind" name="kind">{% for kind in kinds %}<option value="{{ kind }}">{{ kind }}</option>{% endfor %}</select></div>
+    <div><label for="key-scopes">Scopes (optional, comma separated)</label><input type="text" id="key-scopes" name="scopes" placeholder="wire:read"></div>
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <button type="submit" class="btn btn-primary">Create key</button>
+  </div>
+</form>
+{% endif %}
+
+{% elif screen == "policies" %}
+<h1>Upstreams and tool policies</h1>
+{% for upstream in upstreams %}
+<h2>{{ upstream.name }} <span class="muted">({{ upstream.kind }}, {{ upstream.endpoint }})</span></h2>
+<div class="scroll"><table>
+  <thead><tr><th scope="col">Tool pattern</th><th scope="col">Risk</th><th scope="col">Action</th><th scope="col">Remove</th></tr></thead>
+  <tbody>
+    {% for policy in policies_by_upstream.get(upstream.id, []) %}
+    <tr>
+      <td class="mono">{{ policy.tool_pattern }}</td><td>{{ policy.risk }}</td><td>{{ policy.action }}</td>
+      <td>{% if user.role == "admin" %}<form method="post" action="/ui/policies/{{ policy.id }}/delete"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button type="submit" class="btn btn-danger">Delete</button></form>{% endif %}</td>
+    </tr>
+    {% else %}
+    <tr><td colspan="4" class="muted">No policies. Unknown tools are held.</td></tr>
+    {% endfor %}
+  </tbody>
+</table></div>
+{% else %}
+<p class="muted">No upstreams are registered for this organization.</p>
+{% endfor %}
+{% if user.role == "admin" and upstreams %}
+<h2>Add a policy</h2>
+<form method="post" action="/ui/policies" class="panel">
+  {{ field_error(error) }}
+  <div class="form-row">
+    <div><label for="policy-upstream">Upstream</label><select id="policy-upstream" name="upstream_id">{% for upstream in upstreams %}<option value="{{ upstream.id }}">{{ upstream.name }}</option>{% endfor %}</select></div>
+    <div><label for="policy-pattern">Tool pattern</label><input type="text" id="policy-pattern" name="tool_pattern" required placeholder="list_*"></div>
+    <div><label for="policy-risk">Risk</label><select id="policy-risk" name="risk">{% for risk in risks %}<option value="{{ risk }}">{{ risk }}</option>{% endfor %}</select></div>
+    <div><label for="policy-action">Action</label><select id="policy-action" name="action">{% for action in actions %}<option value="{{ action }}">{{ action }}</option>{% endfor %}</select></div>
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <button type="submit" class="btn btn-primary">Add policy</button>
+  </div>
+</form>
+{% endif %}
+
+{% elif screen == "usage" %}
+<h1>LLM usage</h1>
+<dl>
+  <dt>Day (UTC)</dt><dd>{{ day }}</dd>
+  <dt>Spent today</dt><dd class="mono">${{ spent }}</dd>
+  <dt>Daily cap</dt><dd class="mono">${{ cap }}</dd>
+</dl>
+<div class="scroll"><table>
+  <thead><tr><th scope="col">Time (UTC)</th><th scope="col">Model</th><th scope="col">Input tokens</th><th scope="col">Output tokens</th><th scope="col">Cost (USD)</th><th scope="col">Estimated</th></tr></thead>
+  <tbody>
+    {% for event in events %}
+    <tr><td>{{ event.created_at.strftime("%Y-%m-%d %H:%M:%S") }}</td><td class="mono">{{ event.model }}</td><td>{{ event.input_tokens }}</td><td>{{ event.output_tokens }}</td><td class="mono">{{ event.cost_usd }}</td><td>{{ "yes" if event.estimated else "no" }}</td></tr>
+    {% else %}
+    <tr><td colspan="6" class="muted">No LLM usage today.</td></tr>
+    {% endfor %}
+  </tbody>
+</table></div>
+
+{% elif screen == "users" %}
+<h1>Users</h1>
+{{ field_error(error) }}
+{% for row in users %}<form method="post" action="/ui/users/{{ row.id }}/update" id="user-form-{{ row.id }}"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"></form>{% endfor %}
+<div class="scroll"><table>
+  <thead><tr><th scope="col">Email</th><th scope="col">Role</th><th scope="col">Active</th><th scope="col">New password</th><th scope="col">Save</th></tr></thead>
+  <tbody>
+    {% for row in users %}
+    <tr>
+      <td>{{ row.email }}</td>
+      <td><label class="visually-hidden" for="role-{{ row.id }}">Role for {{ row.email }}</label><select id="role-{{ row.id }}" name="role" form="user-form-{{ row.id }}">{% for role in roles %}<option value="{{ role }}"{% if role == row.role %} selected{% endif %}>{{ role }}</option>{% endfor %}</select></td>
+      <td><label class="visually-hidden" for="active-{{ row.id }}">Active for {{ row.email }}</label><input type="checkbox" id="active-{{ row.id }}" name="active" form="user-form-{{ row.id }}"{% if row.active %} checked{% endif %}></td>
+      <td><label class="visually-hidden" for="password-{{ row.id }}">New password for {{ row.email }}</label><input type="password" id="password-{{ row.id }}" name="new_password" form="user-form-{{ row.id }}" autocomplete="new-password"></td>
+      <td><button type="submit" class="btn" form="user-form-{{ row.id }}">Save</button></td>
+    </tr>
+    {% else %}
+    <tr><td colspan="5" class="muted">No users.</td></tr>
+    {% endfor %}
+  </tbody>
+</table></div>
+<h2>Add a user</h2>
+<form method="post" action="/ui/users" class="panel">
+  <div class="form-row">
+    <div><label for="new-email">Email</label><input type="email" id="new-email" name="email" required></div>
+    <div><label for="new-password">Password (12 characters or more)</label><input type="password" id="new-password" name="password" required minlength="12" autocomplete="new-password"></div>
+    <div><label for="new-role">Role</label><select id="new-role" name="role">{% for role in roles %}<option value="{{ role }}">{{ role }}</option>{% endfor %}</select></div>
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <button type="submit" class="btn btn-primary">Add user</button>
+  </div>
+</form>
+{% endif %}
+</main>
+</body>
+</html>
+{% endif %}

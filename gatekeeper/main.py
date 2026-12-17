@@ -5,6 +5,7 @@ import re
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 import structlog
 from fastapi import FastAPI, Request, Response
@@ -12,12 +13,14 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
 from starlette.middleware.sessions import SessionMiddleware
+from starlette.staticfiles import StaticFiles
 
-from gatekeeper import approvals, auth, db, door_mcp
+from gatekeeper import approvals, auth, db, door_mcp, ui
 from gatekeeper.config import configure_logging, settings
 from gatekeeper.models import ApiError, error_response
 
 REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9-]{8,64}$")
+STATIC_DIR = Path(__file__).parent / "static"
 
 log = structlog.get_logger()
 
@@ -65,6 +68,8 @@ def create_app(role: str) -> FastAPI:
         )
         app.include_router(auth.router)
         app.include_router(approvals.router)
+        app.include_router(ui.router)
+        app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
     if role in ("all", "data"):
         app.include_router(door_mcp.router)

@@ -14,6 +14,7 @@ RATE_WINDOW_SECONDS = 60
 RATE_KEY_TTL_SECONDS = 120
 RUN_TTL_SECONDS = 86400
 SPEND_TTL_SECONDS = 172800  # two days, so a reservation made just before midnight can still settle
+MICRO_USD_PER_USD = 1_000_000
 
 
 async def check_rate(api_key_id: uuid.UUID, limit_per_minute: int) -> bool:
@@ -71,6 +72,14 @@ async def reserve_spend(
         await db.redis_client.decrby(key, micro_usd)
         return False
     return True
+
+
+async def read_spend(organization_id: uuid.UUID, day: date) -> int:
+    """What the organization has spent (or reserved) today, in micro-USD."""
+    value = await db.redis_client.get(f"spend:{organization_id}:{day.isoformat()}")
+    if value is None:
+        return 0
+    return int(value)
 
 
 async def settle_spend(

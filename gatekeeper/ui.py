@@ -4,6 +4,11 @@ Every route calls logic that already exists (approvals, auth, audit, limits). Th
 reads data for a screen, or passes a form post on to that logic, and then renders ui.html.
 """
 
+import asyncio
+import glob
+import hashlib
+import ipaddress
+import json
 import re
 import uuid
 from collections.abc import Callable, Coroutine
@@ -11,17 +16,18 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Annotated, Any, Literal
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 
 import structlog
 from fastapi import APIRouter, Depends, Form, Request, Response
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.routing import APIRoute
 from fastapi.templating import Jinja2Templates
-from sqlalchemy import delete, select, text
+from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from gatekeeper import approvals, audit, auth, db, limits
+from gatekeeper import approvals, audit, auth, db, door_mcp, limits, policy
 from gatekeeper.config import settings
 from gatekeeper.models import (
     ApiError,
@@ -29,9 +35,11 @@ from gatekeeper.models import (
     ApiKeyCreate,
     ApprovalTicket,
     AuditEvent,
+    AuditEventIn,
     LoginIn,
     Organization,
     SessionUser,
+    ToolInventory,
     ToolPolicy,
     Upstream,
     UsageEvent,
@@ -53,6 +61,13 @@ RISKS = ("read", "write", "destructive")
 ACTIONS = ("allow", "hold", "deny")
 ROLES = ("admin", "reviewer", "read_only")
 SCOPE_PATTERN = re.compile(r"^[a-z_]+:[a-z_]+$")
+UPSTREAM_NAME_PATTERN = re.compile(r"^[a-z][a-z0-9_-]{0,39}$")
+CREDENTIAL_ENV_PATTERN = re.compile(r"^[A-Z][A-Z0-9_]*$")
+ENDPOINT_SCHEMES = ("http", "https")
+MAX_IMPORT_SERVERS = 50
+MAX_IMPORT_CHARACTERS = 50000
+# Tools that need a person to look come first on the policies page.
+TOOL_STATE_ORDER = {"unreviewed": 0, "changed": 1, "covered": 2, "missing": 3}
 VERDICT_BY_ACTION: dict[str, Literal["approved", "rejected"]] = {
     "approve": "approved",
     "reject": "rejected",
@@ -353,17 +368,187 @@ async def revoke_key(key_id: uuid.UUID, user: Admin) -> Response:
     return RedirectResponse("/ui/keys", status_code=303)
 
 
+def definition_hash(tool: dict[str, Any]) -> str:
+    """One hash over what a tool says about itself, so a silent change can be noticed."""
+    parts = {
+        "description": tool.get("description", ""),
+        "inputSchema": tool.get("inputSchema", {}),
+        "annotations": tool.get("annotations", {}),
+    }
+    text_form = json.dumps(parts, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(text_form.encode("utf-8")).hexdigest()
+
+
+def suggest_policy(annotations: dict[str, Any]) -> tuple[str, str]:
+    """A suggestion from the tool server's own hints. It is only pre-filled, never applied."""
+    if annotations.get("readOnlyHint") is True:
+        return "read", "allow"
+    if annotations.get("destructiveHint") is True:
+        return "destructive", "hold"
+    return "write", "hold"
+
+
+async def record(
+    session: AsyncSession, user: SessionUser, action: str, target: str, metadata: dict[str, Any]
+) -> None:
+    """Add an audit event for an admin change, in the same transaction as the change."""
+    await audit.append(
+        session,
+        AuditEventIn(
+            organization_id=user.organization_id,
+            actor_type="user",
+            actor_id=str(user.user_id),
+            action=action,
+            target=target,
+            decision="allow",
+            request_id=auth.current_request_id(),
+            metadata=metadata,
+        ),
+    )
+
+
+async def check_endpoint(url: str) -> str:
+    """An empty string if the URL is fine to call from the gateway, else the reason it is not."""
+    parsed = urlparse(url)
+    if parsed.scheme not in ENDPOINT_SCHEMES or not parsed.hostname:
+        return "The endpoint must be an http or https URL."
+    if parsed.username or parsed.password:
+        return "Do not put a password in the URL. Name an environment variable for the credential."
+    if settings.upstream_allow_private_hosts:
+        return ""
+    try:
+        found = await asyncio.get_running_loop().getaddrinfo(parsed.hostname, parsed.port or 443)
+    except OSError as exc:
+        log.error("upstream host did not resolve", error=str(exc))
+        return "That host name could not be resolved."
+    for entry in found:
+        address = ipaddress.ip_address(entry[4][0])
+        if (
+            address.is_private
+            or address.is_loopback
+            or address.is_link_local
+            or address.is_reserved
+            or address.is_multicast
+            or address.is_unspecified
+        ):
+            return "That address is on a private or local network, which is not allowed."
+    return ""
+
+
+async def discover_tools(user: SessionUser, upstream_id: uuid.UUID) -> str:
+    """Ask the upstream for its tools and store them. Returns a sentence about what happened."""
+    async with db.tenant_session(user.organization_id) as session:
+        upstream = await session.get(Upstream, upstream_id)
+    if upstream is None:
+        raise ApiError("not_found", "Upstream not found.", 404)
+    try:
+        tools = await door_mcp.tools_of(upstream, use_cache=False)
+    except door_mcp.UPSTREAM_ERRORS as exc:
+        log.error("tool discovery failed", upstream=upstream.name, error_type=type(exc).__name__)
+        return f"{upstream.name} could not be reached. The last known tools are shown."
+
+    added = 0
+    changed = 0
+    removed = 0
+    async with db.tenant_session(user.organization_id) as session:
+        rows = (
+            await session.scalars(
+                select(ToolInventory).where(ToolInventory.upstream_id == upstream_id)
+            )
+        ).all()
+        known = {row.tool_name: row for row in rows}
+        seen: set[str] = set()
+        now = datetime.now(UTC)
+        for tool in tools:
+            name = tool["name"]
+            seen.add(name)
+            new_hash = definition_hash(tool)
+            row = known.get(name)
+            if row is None:
+                session.add(
+                    ToolInventory(
+                        organization_id=user.organization_id,
+                        upstream_id=upstream_id,
+                        tool_name=name,
+                        description=tool.get("description", ""),
+                        annotations=tool.get("annotations", {}),
+                        definition_hash=new_hash,
+                        first_seen_at=now,
+                        last_seen_at=now,
+                    )
+                )
+                added += 1
+                continue
+            if row.definition_hash != new_hash:
+                changed += 1
+            row.description = tool.get("description", "")
+            row.annotations = tool.get("annotations", {})
+            row.definition_hash = new_hash
+            row.missing = False
+            row.last_seen_at = now
+        for name, row in known.items():
+            if name not in seen and not row.missing:
+                row.missing = True
+                removed += 1
+        counts = {"tools": len(tools), "added": added, "changed": changed, "missing": removed}
+        await record(session, user, "upstream.refreshed", upstream.name, counts)
+    log.info("tools discovered", upstream=upstream.name, tools=len(tools))
+    return (
+        f"{upstream.name}: {len(tools)} tools found, {added} new, {changed} changed, "
+        f"{removed} no longer offered."
+    )
+
+
 async def render_policies(
-    request: Request, user: SessionUser, status_code: int = 200, error: str = ""
+    request: Request,
+    user: SessionUser,
+    status_code: int = 200,
+    error: str = "",
+    notice: str = "",
+    import_text: str = "",
+    import_entries: list[dict[str, str]] | None = None,
 ) -> Response:
     async with db.tenant_session(user.organization_id) as session:
         upstreams = (await session.scalars(select(Upstream).order_by(Upstream.name))).all()
         policies = (
             await session.scalars(select(ToolPolicy).order_by(ToolPolicy.tool_pattern))
         ).all()
+        inventory = (
+            await session.scalars(select(ToolInventory).order_by(ToolInventory.tool_name))
+        ).all()
     policies_by_upstream: dict[uuid.UUID, list[ToolPolicy]] = {}
-    for policy in policies:
-        policies_by_upstream.setdefault(policy.upstream_id, []).append(policy)
+    for policy_row in policies:
+        policies_by_upstream.setdefault(policy_row.upstream_id, []).append(policy_row)
+
+    tools_by_upstream: dict[uuid.UUID, list[dict[str, Any]]] = {}
+    for tool in inventory:
+        result = policy.evaluate(
+            policies_by_upstream.get(tool.upstream_id, []), tool.tool_name, None
+        )
+        if tool.missing:
+            state = "missing"
+        elif tool.reviewed_hash is not None and tool.reviewed_hash != tool.definition_hash:
+            state = "changed"
+        elif result.matched_pattern is None:
+            state = "unreviewed"
+        else:
+            state = "covered"
+        if result.matched_pattern is None:
+            risk, action = suggest_policy(tool.annotations)
+        else:
+            risk, action = result.risk, result.action
+        tools_by_upstream.setdefault(tool.upstream_id, []).append(
+            {
+                "row": tool,
+                "state": state,
+                "matched": result.matched_pattern or "",
+                "risk": risk,
+                "action": action,
+            }
+        )
+    for tool_rows in tools_by_upstream.values():
+        tool_rows.sort(key=lambda item: (TOOL_STATE_ORDER[item["state"]], item["row"].tool_name))
+
     return await render(
         request,
         "policies",
@@ -371,9 +556,13 @@ async def render_policies(
         status_code=status_code,
         upstreams=upstreams,
         policies_by_upstream=policies_by_upstream,
+        tools_by_upstream=tools_by_upstream,
         risks=RISKS,
         actions=ACTIONS,
         error=error,
+        notice=notice,
+        import_text=import_text,
+        import_entries=import_entries or [],
     )
 
 
@@ -410,6 +599,13 @@ async def add_policy(
                     action=action,
                 )
             )
+            await record(
+                session,
+                user,
+                "policy.created",
+                f"{upstream.name}.{tool_pattern}",
+                {"risk": risk, "action": action},
+            )
     except IntegrityError as exc:
         log.error("policy was not added", error=str(exc.orig))
         return await render_policies(
@@ -421,10 +617,215 @@ async def add_policy(
 @router.post("/policies/{policy_id}/delete")
 async def delete_policy(policy_id: uuid.UUID, user: Admin) -> Response:
     async with db.tenant_session(user.organization_id) as session:
-        result = await session.execute(delete(ToolPolicy).where(ToolPolicy.id == policy_id))
-    if result.rowcount == 0:  # type: ignore[attr-defined]
-        raise ApiError("not_found", "Policy not found.", 404)
+        found = await session.get(ToolPolicy, policy_id)
+        if found is None:
+            raise ApiError("not_found", "Policy not found.", 404)
+        upstream = await session.get(Upstream, found.upstream_id)
+        target = f"{upstream.name if upstream else 'unknown'}.{found.tool_pattern}"
+        await session.delete(found)
+        await record(session, user, "policy.deleted", target, {})
     return RedirectResponse("/ui/policies", status_code=303)
+
+
+@router.post("/policies/tools/{tool_id}")
+async def set_tool_policy(
+    request: Request,
+    tool_id: uuid.UUID,
+    user: Admin,
+    risk: Annotated[str, Form()],
+    action: Annotated[str, Form()],
+) -> Response:
+    """Confirm a policy for one discovered tool, by its exact name."""
+    if risk not in RISKS or action not in ACTIONS:
+        return await render_policies(request, user, 422, "Choose a risk and an action.")
+    async with db.tenant_session(user.organization_id) as session:
+        tool = await session.get(ToolInventory, tool_id)
+        if tool is None:
+            raise ApiError("not_found", "Tool not found.", 404)
+        upstream = await session.get(Upstream, tool.upstream_id)
+        if upstream is None:
+            raise ApiError("not_found", "Upstream not found.", 404)
+        pattern = glob.escape(tool.tool_name)
+        existing = await session.scalar(
+            select(ToolPolicy).where(
+                ToolPolicy.upstream_id == tool.upstream_id, ToolPolicy.tool_pattern == pattern
+            )
+        )
+        if existing is None:
+            session.add(
+                ToolPolicy(
+                    organization_id=user.organization_id,
+                    upstream_id=tool.upstream_id,
+                    tool_pattern=pattern,
+                    risk=risk,
+                    action=action,
+                )
+            )
+            event = "policy.created"
+        else:
+            existing.risk = risk
+            existing.action = action
+            event = "policy.updated"
+        tool.reviewed_hash = tool.definition_hash
+        await record(
+            session,
+            user,
+            event,
+            f"{upstream.name}.{tool.tool_name}",
+            {"risk": risk, "action": action},
+        )
+    return RedirectResponse("/ui/policies", status_code=303)
+
+
+@router.post("/policies/upstreams")
+async def add_upstream(
+    request: Request,
+    user: Admin,
+    name: Annotated[str, Form()],
+    endpoint: Annotated[str, Form()],
+    credential_env: Annotated[str, Form()] = "",
+) -> Response:
+    name = name.strip()
+    endpoint = endpoint.strip()
+    credential_env = credential_env.strip()
+    if not UPSTREAM_NAME_PATTERN.match(name):
+        return await render_policies(
+            request,
+            user,
+            422,
+            "The name uses lowercase letters, digits, - and _, and starts with a letter.",
+        )
+    if credential_env and not CREDENTIAL_ENV_PATTERN.match(credential_env):
+        return await render_policies(
+            request,
+            user,
+            422,
+            "The credential variable is a name like GITHUB_TOKEN, not the secret.",
+        )
+    problem = await check_endpoint(endpoint)
+    if problem:
+        return await render_policies(request, user, 422, problem)
+    try:
+        async with db.tenant_session(user.organization_id) as session:
+            upstream = Upstream(
+                organization_id=user.organization_id,
+                name=name,
+                kind="mcp",
+                endpoint=endpoint,
+                credential_env=credential_env or None,
+                config={"transport": "http"},
+            )
+            session.add(upstream)
+            await session.flush()
+            upstream_id = upstream.id
+            await record(
+                session, user, "upstream.added", name, {"host": urlparse(endpoint).hostname}
+            )
+    except IntegrityError as exc:
+        log.error("upstream was not added", error=str(exc.orig))
+        return await render_policies(request, user, 409, "An upstream with that name exists.")
+    notice = await discover_tools(user, upstream_id)
+    return await render_policies(request, user, 201, notice=notice)
+
+
+@router.post("/policies/upstreams/{upstream_id}/refresh")
+async def refresh_upstream(request: Request, upstream_id: uuid.UUID, user: Admin) -> Response:
+    notice = await discover_tools(user, upstream_id)
+    return await render_policies(request, user, notice=notice)
+
+
+async def read_import(config_text: str, existing_names: set[str]) -> list[dict[str, str]]:
+    """Turn a pasted mcpServers block into one entry per server: ok, or refused with a reason."""
+    try:
+        data = json.loads(config_text)
+    except ValueError:
+        raise ApiError("invalid_request", "That is not valid JSON.", 422) from None
+    servers = data.get("mcpServers", data) if isinstance(data, dict) else None
+    if not isinstance(servers, dict) or not servers:
+        raise ApiError("invalid_request", "Paste an object with an mcpServers section.", 422)
+
+    entries: list[dict[str, str]] = []
+    used: set[str] = set(existing_names)
+    for raw_name, spec in list(servers.items())[:MAX_IMPORT_SERVERS]:
+        name = re.sub(r"[^a-z0-9_-]", "_", str(raw_name).lower())
+        entry = {"name": name, "url": "", "status": "refused", "reason": "", "note": ""}
+        entries.append(entry)
+        if not isinstance(spec, dict):
+            entry["reason"] = "The entry is not an object."
+        elif "command" in spec:
+            entry["reason"] = "It launches a local command. Only URL servers are supported."
+        elif not (spec.get("url") or spec.get("serverUrl")):
+            entry["reason"] = "It has no url."
+        elif not UPSTREAM_NAME_PATTERN.match(name):
+            entry["reason"] = "The name is not allowed."
+        elif name in used:
+            entry["reason"] = "That name is already registered."
+        else:
+            entry["url"] = str(spec.get("url") or spec.get("serverUrl"))
+            entry["reason"] = await check_endpoint(entry["url"])
+            if not entry["reason"]:
+                entry["status"] = "ok"
+                used.add(name)
+        headers = spec.get("headers") if isinstance(spec, dict) else None
+        if isinstance(headers, dict) and headers:
+            entry["note"] = (
+                "Headers were not stored: " + ", ".join(sorted(str(key) for key in headers)) + ". "
+                "Put the secret in .env and name its variable below."
+            )
+    return entries
+
+
+@router.post("/policies/import")
+async def import_config(
+    request: Request,
+    user: Admin,
+    config_text: Annotated[str, Form()],
+    confirm: Annotated[str, Form()] = "",
+) -> Response:
+    if len(config_text) > MAX_IMPORT_CHARACTERS:
+        return await render_policies(request, user, 422, "That config is too large.")
+    async with db.tenant_session(user.organization_id) as session:
+        existing = set((await session.scalars(select(Upstream.name))).all())
+    try:
+        entries = await read_import(config_text, existing)
+    except ApiError as error:
+        return await render_policies(request, user, error.status, error.message)
+    if confirm != "yes":
+        return await render_policies(request, user, import_text=config_text, import_entries=entries)
+
+    form = await request.form()
+    notices: list[str] = []
+    for entry in entries:
+        if entry["status"] != "ok":
+            notices.append(f"{entry['name']}: skipped. {entry['reason']}")
+            continue
+        credential_env = str(form.get(f"credential_env__{entry['name']}", "")).strip()
+        if credential_env and not CREDENTIAL_ENV_PATTERN.match(credential_env):
+            notices.append(
+                f"{entry['name']}: skipped. The credential variable is not a valid name."
+            )
+            continue
+        async with db.tenant_session(user.organization_id) as session:
+            upstream = Upstream(
+                organization_id=user.organization_id,
+                name=entry["name"],
+                kind="mcp",
+                endpoint=entry["url"],
+                credential_env=credential_env or None,
+                config={"transport": "http"},
+            )
+            session.add(upstream)
+            await session.flush()
+            upstream_id = upstream.id
+            await record(
+                session,
+                user,
+                "upstream.added",
+                entry["name"],
+                {"host": urlparse(entry["url"]).hostname, "source": "config import"},
+            )
+        notices.append(await discover_tools(user, upstream_id))
+    return await render_policies(request, user, notice=" ".join(notices))
 
 
 @router.get("/usage")
@@ -484,6 +885,7 @@ async def add_user(
     try:
         async with db.tenant_session(user.organization_id) as session:
             await auth.create_user(session, user.organization_id, email, password, role)
+            await record(session, user, "user.created", email, {"role": role})
     except IntegrityError as exc:
         log.error("user was not added", error=str(exc.orig))
         return await render_users(request, user, 409, "A user with that email already exists.")
@@ -518,4 +920,11 @@ async def update_user(
         target.active = is_active
         if new_password:
             target.password_hash = auth.password_hasher.hash(new_password)
+        await record(
+            session,
+            user,
+            "user.updated",
+            target.email,
+            {"role": role, "active": is_active, "password_reset": bool(new_password)},
+        )
     return RedirectResponse("/ui/users", status_code=303)

@@ -276,9 +276,23 @@ async def create_key(
     body: ApiKeyCreate, user: Annotated[SessionUser, Depends(require_role("admin"))]
 ) -> ApiKeyCreated:
     async with db.tenant_session(user.organization_id) as session:
-        return await create_api_key(
+        created = await create_api_key(
             session, user.organization_id, body.label, body.kind, body.scopes, user.user_id
         )
+        await audit.append(
+            session,
+            AuditEventIn(
+                organization_id=user.organization_id,
+                actor_type="user",
+                actor_id=str(user.user_id),
+                action="key.created",
+                target=created.prefix,
+                decision="allow",
+                request_id=current_request_id(),
+                metadata={"kind": body.kind, "label": body.label},
+            ),
+        )
+    return created
 
 
 @router.get("/api-keys")
@@ -312,4 +326,16 @@ async def revoke_key(
                 text("update api_keys set revoked_at = now() where id = :id"), {"id": key_id}
             )
             await session.refresh(row)
+            await audit.append(
+                session,
+                AuditEventIn(
+                    organization_id=user.organization_id,
+                    actor_type="user",
+                    actor_id=str(user.user_id),
+                    action="key.revoked",
+                    target=row.prefix,
+                    decision="allow",
+                    request_id=current_request_id(),
+                ),
+            )
     return ApiKeyOut.model_validate(row)

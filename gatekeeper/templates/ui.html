@@ -73,6 +73,7 @@ a { color: var(--accent); }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 h1 { font-size: 16px; font-weight: 600; margin: 0 0 16px; }
 h2 { font-size: 13px; font-weight: 600; margin: 24px 0 8px; }
+h3 { font-size: 13px; font-weight: 600; margin: 16px 0 8px; color: var(--muted); }
 .mono, pre, code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
 .muted { color: var(--muted); }
 .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
@@ -95,7 +96,13 @@ tr[aria-selected="true"] td:first-child { border-left: 2px solid var(--accent); 
 .chip-pending, .chip-expired { color: var(--warning); border-color: var(--warning); }
 .chip-approved, .chip-executed, .chip-intact { color: var(--success); border-color: var(--success); }
 .chip-rejected, .chip-broken, .chip-revoked { color: var(--danger); border-color: var(--danger); }
+.chip-unreviewed, .chip-changed { color: var(--warning); border-color: var(--warning); }
+.chip-covered { color: var(--success); border-color: var(--success); }
+.chip-missing { color: var(--muted); border-color: var(--muted); }
 label { display: block; margin-bottom: 4px; color: var(--muted); }
+textarea { background: var(--panel); color: var(--text); border: 1px solid var(--control-border); border-radius: 4px; padding: 4px 8px; font: inherit; max-width: 100%; }
+.notice { border: 1px solid var(--success); border-radius: 4px; padding: 8px 12px; margin: 0 0 16px; }
+.inline-form { display: flex; gap: 4px; align-items: center; margin: 0; }
 input[type="text"], input[type="email"], input[type="password"], input[type="search"], select { background: var(--panel); color: var(--text); border: 1px solid var(--control-border); border-radius: 4px; padding: 4px 8px; height: 28px; font: inherit; }
 .btn { background: var(--panel); color: var(--text); border: 1px solid var(--control-border); border-radius: 4px; padding: 0 12px; height: 28px; font: inherit; cursor: pointer; }
 .btn-primary { background: var(--accent); color: var(--primary-fg); border-color: var(--accent); }
@@ -261,8 +268,48 @@ pre { background: var(--panel); border: 1px solid var(--border); border-radius: 
 
 {% elif screen == "policies" %}
 <h1>Upstreams and tool policies</h1>
+{{ field_error(error) }}
+{% if notice %}<p class="notice" role="status">{{ notice }}</p>{% endif %}
+<p class="muted">Tools are discovered from each upstream. <strong>unreviewed</strong> means no policy matches yet, so calls are held. <strong>changed</strong> means the description or schema differs from when a policy was last confirmed. Confirm a policy to clear it.</p>
 {% for upstream in upstreams %}
 <h2>{{ upstream.name }} <span class="muted">({{ upstream.kind }}, {{ upstream.endpoint }})</span></h2>
+{% if upstream.kind == "mcp" %}
+<h3>Discovered tools</h3>
+{% if user.role == "admin" %}
+<form method="post" action="/ui/policies/upstreams/{{ upstream.id }}/refresh" class="form-row">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <button type="submit" class="btn">Refresh tools from {{ upstream.name }}</button>
+</form>
+{% endif %}
+<div class="scroll"><table>
+  <thead><tr><th scope="col">State</th><th scope="col">Tool</th><th scope="col">Description</th><th scope="col">Policy now</th>{% if user.role == "admin" %}<th scope="col">Confirm policy</th>{% endif %}</tr></thead>
+  <tbody>
+    {% for item in tools_by_upstream.get(upstream.id, []) %}
+    <tr>
+      <td>{{ chip(item.state) }}</td>
+      <td class="mono">{{ item.row.tool_name }}</td>
+      <td>{{ item.row.description | truncate(80) }}</td>
+      <td>{% if item.matched %}<span class="mono">{{ item.matched }}</span>: {{ item.risk }}, {{ item.action }}{% else %}none, held{% endif %}</td>
+      {% if user.role == "admin" %}
+      <td>
+        <form method="post" action="/ui/policies/tools/{{ item.row.id }}" class="inline-form">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <label class="visually-hidden" for="tool-risk-{{ item.row.id }}">Risk for {{ item.row.tool_name }}</label>
+          <select id="tool-risk-{{ item.row.id }}" name="risk">{% for risk in risks %}<option value="{{ risk }}"{% if risk == item.risk %} selected{% endif %}>{{ risk }}</option>{% endfor %}</select>
+          <label class="visually-hidden" for="tool-action-{{ item.row.id }}">Action for {{ item.row.tool_name }}</label>
+          <select id="tool-action-{{ item.row.id }}" name="action">{% for action in actions %}<option value="{{ action }}"{% if action == item.action %} selected{% endif %}>{{ action }}</option>{% endfor %}</select>
+          <button type="submit" class="btn">{% if item.matched %}Confirm{% else %}Set{% endif %}</button>
+        </form>
+      </td>
+      {% endif %}
+    </tr>
+    {% else %}
+    <tr><td colspan="5" class="muted">No tools discovered yet. Use Refresh.</td></tr>
+    {% endfor %}
+  </tbody>
+</table></div>
+{% endif %}
+<h3>Policies</h3>
 <div class="scroll"><table>
   <thead><tr><th scope="col">Tool pattern</th><th scope="col">Risk</th><th scope="col">Action</th><th scope="col">Remove</th></tr></thead>
   <tbody>
@@ -279,10 +326,10 @@ pre { background: var(--panel); border: 1px solid var(--border); border-radius: 
 {% else %}
 <p class="muted">No upstreams are registered for this organization.</p>
 {% endfor %}
-{% if user.role == "admin" and upstreams %}
+{% if user.role == "admin" %}
+{% if upstreams %}
 <h2>Add a policy</h2>
 <form method="post" action="/ui/policies" class="panel">
-  {{ field_error(error) }}
   <div class="form-row">
     <div><label for="policy-upstream">Upstream</label><select id="policy-upstream" name="upstream_id">{% for upstream in upstreams %}<option value="{{ upstream.id }}">{{ upstream.name }}</option>{% endfor %}</select></div>
     <div><label for="policy-pattern">Tool pattern</label><input type="text" id="policy-pattern" name="tool_pattern" required placeholder="list_*"></div>
@@ -292,6 +339,49 @@ pre { background: var(--panel); border: 1px solid var(--border); border-radius: 
     <button type="submit" class="btn btn-primary">Add policy</button>
   </div>
 </form>
+{% endif %}
+
+<h2>Add an MCP upstream</h2>
+<form method="post" action="/ui/policies/upstreams" class="panel">
+  <div class="form-row">
+    <div><label for="upstream-name">Name</label><input type="text" id="upstream-name" name="name" required placeholder="github"></div>
+    <div><label for="upstream-endpoint">Endpoint URL</label><input type="text" id="upstream-endpoint" name="endpoint" required placeholder="https://mcp.example.com/mcp" size="40"></div>
+    <div><label for="upstream-credential">Credential variable (optional)</label><input type="text" id="upstream-credential" name="credential_env" placeholder="GITHUB_TOKEN"></div>
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <button type="submit" class="btn btn-primary">Add and discover tools</button>
+  </div>
+  <p class="muted">The secret itself stays in .env. Only the variable name is stored here.</p>
+</form>
+
+<h2>Import MCP servers from an agent config</h2>
+<form method="post" action="/ui/policies/import" class="panel">
+  <div><label for="import-config">Paste the mcpServers JSON</label><textarea id="import-config" name="config_text" rows="6" cols="80" required>{{ import_text }}</textarea></div>
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <p><button type="submit" class="btn">Preview import</button></p>
+  <p class="muted">Servers that launch a local command are refused, and headers are never stored.</p>
+</form>
+{% if import_entries %}
+<h3>Import preview</h3>
+<form method="post" action="/ui/policies/import" class="panel">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <input type="hidden" name="config_text" value="{{ import_text }}">
+  <input type="hidden" name="confirm" value="yes">
+  <div class="scroll"><table>
+    <thead><tr><th scope="col">Name</th><th scope="col">Endpoint</th><th scope="col">Result</th><th scope="col">Credential variable</th></tr></thead>
+    <tbody>
+      {% for entry in import_entries %}
+      <tr>
+        <td class="mono">{{ entry.name }}</td>
+        <td class="mono">{{ entry.url }}</td>
+        <td>{% if entry.status == "ok" %}will register{% else %}<span class="danger-text">refused: {{ entry.reason }}</span>{% endif %}{% if entry.note %}<br><span class="muted">{{ entry.note }}</span>{% endif %}</td>
+        <td>{% if entry.status == "ok" %}<label class="visually-hidden" for="credential-{{ entry.name }}">Credential variable for {{ entry.name }}</label><input type="text" id="credential-{{ entry.name }}" name="credential_env__{{ entry.name }}" placeholder="optional">{% endif %}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table></div>
+  <p><button type="submit" class="btn btn-primary">Register the servers marked will register</button></p>
+</form>
+{% endif %}
 {% endif %}
 
 {% elif screen == "usage" %}

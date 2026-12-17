@@ -103,9 +103,9 @@ async def open_upstream(upstream: Upstream) -> AsyncIterator[Client]:
         yield client
 
 
-async def tools_of(upstream: Upstream) -> list[dict[str, Any]]:
+async def tools_of(upstream: Upstream, use_cache: bool = True) -> list[dict[str, Any]]:
     cached = tools_cache.get(upstream.id)
-    if cached is not None and time.monotonic() - cached[0] < TOOLS_CACHE_SECONDS:
+    if use_cache and cached is not None and time.monotonic() - cached[0] < TOOLS_CACHE_SECONDS:
         return cached[1]
     async with asyncio.timeout(LIST_TIMEOUT_SECONDS), open_upstream(upstream) as client:
         listed = await client.list_tools()

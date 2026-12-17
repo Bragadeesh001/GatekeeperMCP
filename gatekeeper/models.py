@@ -230,6 +230,26 @@ class Upstream(Base):
     created_at: Mapped[datetime] = mapped_column(server_default=func.now())
 
 
+class ToolInventory(Base):
+    __tablename__ = "tool_inventory"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    organization_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("organizations.id")
+    )
+    upstream_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("upstreams.id"))
+    tool_name: Mapped[str] = mapped_column(Text)
+    description: Mapped[str] = mapped_column(Text, server_default=text("''"))
+    annotations: Mapped[dict[str, Any]] = mapped_column(JSONB, server_default=text("'{}'"))
+    definition_hash: Mapped[str] = mapped_column(Text)
+    reviewed_hash: Mapped[str | None] = mapped_column(Text)
+    missing: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
+    first_seen_at: Mapped[datetime] = mapped_column(server_default=func.now())
+    last_seen_at: Mapped[datetime] = mapped_column(server_default=func.now())
+
+
 class ToolPolicy(Base):
     __tablename__ = "tool_policies"
 

@@ -90,7 +90,7 @@ async def test_tools_list_names_tools_and_skips_a_dead_upstream(
 
     assert response.status_code == 200
     names = sorted(tool["name"] for tool in response.json()["result"]["tools"])
-    assert names == ["fake.create_issue", "fake.echo"]
+    assert names == ["fake.create_issue", "fake.echo", "fake.lookup_issue"]
     failures = [entry for entry in logs if entry["event"] == "mcp.upstream_list_failed"]
     assert [entry["upstream"] for entry in failures] == ["dead"]
 

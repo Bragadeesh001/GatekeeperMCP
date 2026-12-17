@@ -68,6 +68,8 @@ class Settings(BaseSettings):
     gemini_default_model: str = "gemini-3.1-flash-lite"
     gemini_api_key: str = ""
     github_personal_access_token: str = ""
+    # Off by default: an admin-supplied upstream URL must not reach loopback or private networks.
+    upstream_allow_private_hosts: bool = False
     mcp_hold_seconds: int = 30
     mcp_allowed_origins: str = "http://localhost:8000,http://127.0.0.1:8000"
     wire_port: int = 6432

@@ -13,7 +13,11 @@ AgentKeyFactory = Callable[..., Awaitable[str]]
 UPSTREAM_NAME = "github"
 
 
-async def seed_upstream(organization_id: uuid.UUID, rules: list[tuple[str, str, str]]) -> None:
+async def seed_upstream(
+    organization_id: uuid.UUID,
+    rules: list[tuple[str, str, str]],
+    argument_rules: dict[str, str] | None = None,
+) -> None:
     """Add an upstream with (pattern, risk, action) rules for one test's organization."""
     async with db.tenant_session(organization_id) as session:
         upstream = Upstream(
@@ -32,6 +36,7 @@ async def seed_upstream(organization_id: uuid.UUID, rules: list[tuple[str, str, 
                     tool_pattern=pattern,
                     risk=risk,
                     action=action,
+                    argument_rules=argument_rules or {},
                 )
             )
 

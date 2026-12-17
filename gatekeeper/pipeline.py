@@ -11,7 +11,7 @@ from typing import Any
 
 import structlog
 
-from gatekeeper import approvals, audit, auth, db, limits, policy
+from gatekeeper import approvals, audit, auth, db, limits, policy, sql_classify
 from gatekeeper.models import (
     Action,
     AuditEventIn,
@@ -115,6 +115,18 @@ async def decide(
             loaded = await policy.load_policies(session, upstream)
             rules = loaded[1] if loaded is not None else []
             result = policy.evaluate(rules, tool, risk_hint)
+
+            # A rule can say "this tool carries SQL in argument X". The rule trusts the tool name,
+            # but the SQL decides: anything that is not provably a read is held. A missing or
+            # non-text argument cannot be checked, so it counts as a write too.
+            sql_argument = result.argument_rules.get("sql_argument")
+            if sql_argument is not None and risk_hint != "write":
+                sql = arguments.get(sql_argument)
+                if not isinstance(sql, str) or sql_classify.classify(sql)[0] in (
+                    "write",
+                    "unsupported",
+                ):
+                    result = policy.evaluate(rules, tool, "write")
             risk = result.risk
             action = result.action
             if action == "allow":

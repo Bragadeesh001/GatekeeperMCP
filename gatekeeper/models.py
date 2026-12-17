@@ -18,6 +18,8 @@ Role = Literal["admin", "reviewer", "read_only"]
 ActorType = Literal["agent", "user", "system", "data_plane"]
 KeyKind = Literal["agent", "wire", "data_plane"]
 TicketStatus = Literal["pending", "approved", "rejected", "expired", "executed"]
+SqlVerdictKind = Literal["read", "write", "control", "unsupported"]
+SqlVerdict = tuple[SqlVerdictKind, str]  # the verdict and a short reason
 DecisionReason = Literal[
     "allowed",
     "approved",

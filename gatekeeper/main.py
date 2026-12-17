@@ -13,7 +13,7 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import text
 from starlette.middleware.sessions import SessionMiddleware
 
-from gatekeeper import approvals, auth, db
+from gatekeeper import approvals, auth, db, door_mcp
 from gatekeeper.config import configure_logging, settings
 from gatekeeper.models import ApiError, error_response
 
@@ -65,6 +65,9 @@ def create_app(role: str) -> FastAPI:
         )
         app.include_router(auth.router)
         app.include_router(approvals.router)
+
+    if role in ("all", "data"):
+        app.include_router(door_mcp.router)
 
     @app.exception_handler(ApiError)
     async def handle_api_error(request: Request, exc: ApiError) -> JSONResponse:

@@ -55,7 +55,7 @@ async def test_a_hold_creates_one_pending_ticket(
     assert decision.ticket_id == ticket.id
     assert ticket.status == "pending"
     assert ticket.args_hash == decision.args_hash
-    assert ticket.scrubbed_arguments == {}
+    assert ticket.scrubbed_arguments == {"title": "x"}
     lifetime = ticket.expires_at - ticket.created_at
     assert abs(lifetime - timedelta(hours=24)) < timedelta(seconds=TTL_TOLERANCE_SECONDS)
 

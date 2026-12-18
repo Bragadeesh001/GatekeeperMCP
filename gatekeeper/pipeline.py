@@ -1,9 +1,10 @@
 """The one function every door calls to learn what to do with an agent's call.
 
-Stage order, as built so far: authenticate, key kind, claim an approved ticket, limits (rate,
-steps, loop), policy, spend, ticket for a hold, decision, audit. Scrubbing comes in a later step.
+Stage order, as built so far: authenticate, scrub, key kind, claim an approved ticket, limits
+(rate, steps, loop), policy, spend, ticket for a hold, decision, audit.
 """
 
+import asyncio
 import hashlib
 import time
 from datetime import UTC, datetime
@@ -11,7 +12,7 @@ from typing import Any
 
 import structlog
 
-from gatekeeper import approvals, audit, auth, db, limits, policy, sql_classify
+from gatekeeper import approvals, audit, auth, db, limits, policy, scrub, sql_classify
 from gatekeeper.models import (
     Action,
     AuditEventIn,
@@ -29,6 +30,7 @@ STATUS_PAYMENT_REQUIRED = 402
 STATUS_FORBIDDEN = 403
 STATUS_LOOP_DETECTED = 409
 STATUS_TOO_MANY_REQUESTS = 429
+STATUS_UNAVAILABLE = 503
 SUMMARY_MAX_CHARS = 2000
 MILLISECONDS_PER_SECOND = 1000
 
@@ -75,6 +77,16 @@ async def decide(
     run = run_id or str(key.key_id)
     call_hash = f"{upstream}.{tool}.{args_hash}"
 
+    # Only this copy is ever stored. It is made first, so a scrubbing failure refuses the call
+    # before an approved ticket is used up. Name detection is CPU work, hence the thread.
+    scrubbed_arguments: dict[str, Any] = {}
+    scrub_failed = False
+    try:
+        scrubbed_arguments = await asyncio.to_thread(scrub.scrub_value, arguments)
+    except scrub.ScrubError as exc:
+        log.error("scrubbing failed", door=door, upstream=upstream, tool=tool, error=str(exc))
+        scrub_failed = True
+
     async with db.tenant_session(key.organization_id) as session:
         organization = await session.get(Organization, key.organization_id)
         if organization is None:
@@ -85,7 +97,7 @@ async def decide(
         # loops, or an agent waiting on a reviewer would trip its own limits.
         claimed_ticket_id = None
         open_ticket = False
-        if key.kind == expected_kind:
+        if key.kind == expected_kind and not scrub_failed:
             claimed_ticket_id = await approvals.claim_approved(
                 session, key.organization_id, upstream, tool, args_hash, key.key_id, request_id
             )
@@ -98,6 +110,8 @@ async def decide(
         action: Action
         if key.kind != expected_kind:
             action, reason, http_status = "deny", "wrong_key_kind", STATUS_FORBIDDEN
+        elif scrub_failed:
+            action, reason, http_status = "deny", "scrub_failed", STATUS_UNAVAILABLE
         elif claimed_ticket_id is not None:
             action, reason, http_status = "allow", "approved", STATUS_ALLOWED
         elif not await limits.check_rate(key.key_id, organization.rate_limit_per_minute):
@@ -145,8 +159,6 @@ async def decide(
                     action, reason, http_status = "deny", "spend_cap", STATUS_PAYMENT_REQUIRED
 
             if action == "hold":
-                # Until scrubbing exists (step 14) nothing from the call is stored in the ticket.
-                scrubbed_arguments: dict[str, Any] = {}
                 summary = f"{door} {upstream}.{tool} {audit.canonical_json(scrubbed_arguments)}"
                 ticket_id = await approvals.create_or_reuse(
                     session,
@@ -171,6 +183,7 @@ async def decide(
             api_key_id=key.key_id,
             ticket_id=ticket_id,
             args_hash=args_hash,
+            scrubbed_arguments=scrubbed_arguments,
         )
         await audit.append(
             session,
@@ -188,8 +201,7 @@ async def decide(
                     "risk": risk,
                     "args_hash": args_hash,
                     "ticket_id": str(ticket_id) if ticket_id is not None else None,
-                    # Filled in by the scrubbing step. Until then nothing from the call is stored.
-                    "scrubbed_arguments": {},
+                    "scrubbed_arguments": scrubbed_arguments,
                 },
             ),
         )

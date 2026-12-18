@@ -193,7 +193,7 @@ pre { background: var(--panel); border: 1px solid var(--border); border-radius: 
   <dt>Expires</dt><dd>{{ ticket.expires_at.strftime("%Y-%m-%d %H:%M:%S") }} UTC</dd>
 </dl>
 <h2>Scrubbed arguments</h2>
-<pre class="mono">{{ ticket.scrubbed_arguments | tojson(indent=2) }}</pre>
+<pre class="mono">{{ arguments_json }}</pre>
 {% if can_decide and ticket.status == "pending" %}
 <div class="form-row">
   <form method="post" action="/ui/tickets/{{ ticket.id }}/approve"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button type="submit" class="btn btn-primary">Approve</button></form>

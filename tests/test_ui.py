@@ -32,7 +32,12 @@ async def make_held_ticket(
     await seed_upstream(organization_id, [("list_*", "read", "allow")])
     key = await agent_key_factory(organization_id)
     decision = await pipeline.decide(
-        "mcp", key, UPSTREAM_NAME, "create_issue", {"title": "x"}, request_id="request-00000001"
+        "mcp",
+        key,
+        UPSTREAM_NAME,
+        "create_issue",
+        {"title": "<b> from jane@acme.com"},
+        request_id="request-00000001",
     )
     assert decision.ticket_id is not None
     return decision.ticket_id
@@ -279,6 +284,9 @@ async def test_ticket_page_shows_the_arguments_and_history(
 
     assert found.status_code == 200
     assert "pipeline.decided" in found.text
+    # The placeholder is readable, and markup from the agent stays inert text.
+    assert "&lt;b&gt; from &lt;EMAIL_1&gt;" in found.text
+    assert "jane@acme.com" not in found.text
     assert missing.status_code == 404
     assert "Ticket not found." in missing.text
 

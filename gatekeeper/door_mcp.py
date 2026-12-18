@@ -50,6 +50,7 @@ DENY_MESSAGES = {
     "step_limit": "This run has used all of its allowed calls.",
     "loop_detected": "The same call was repeated too many times in a row.",
     "spend_cap": "The daily spend cap would be exceeded.",
+    "scrub_failed": "The call could not be checked safely. Try again later.",
 }
 
 log = structlog.get_logger()

@@ -258,11 +258,14 @@ async def ticket_detail(request: Request, ticket_id: uuid.UUID, user: Viewer) ->
                 .order_by(AuditEvent.seq)
             )
         ).all()
+    # Formatted here, not with Jinja's tojson, which would show <EMAIL_1> as \u003cEMAIL_1\u003e.
+    arguments_json = json.dumps(ticket.scrubbed_arguments, indent=2, ensure_ascii=False)
     return await render(
         request,
         "ticket",
         user,
         ticket=ticket,
+        arguments_json=arguments_json,
         requester=requester,
         history=history,
         can_decide=user.role in ("admin", "reviewer"),

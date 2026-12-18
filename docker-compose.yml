@@ -45,8 +45,8 @@ services:
     environment:
       GATEKEEPER_ROLE: all
       WIRE_HOST: 0.0.0.0
-      DATABASE_URL: postgresql+psycopg://gatekeeper_app:app_local_pw@postgres:5432/gatekeeper
-      MIGRATION_DATABASE_URL: postgresql+psycopg://gatekeeper_owner:owner_local_pw@postgres:5432/gatekeeper
+      DATABASE_URL: postgresql+psycopg://gatekeeper_app:${APP_DB_PASSWORD:-app_local_pw}@postgres:5432/gatekeeper
+      MIGRATION_DATABASE_URL: postgresql+psycopg://gatekeeper_owner:${OWNER_DB_PASSWORD:-owner_local_pw}@postgres:5432/gatekeeper
       REDIS_URL: redis://redis:6379/0
       DEMO_TARGET_RO_DSN: postgresql://target_ro:target_ro_local_pw@postgres:5432/demo_target
       DEMO_TARGET_RW_DSN: postgresql://target_rw:target_rw_local_pw@postgres:5432/demo_target
@@ -76,8 +76,8 @@ services:
     env_file: .env
     environment:
       GATEKEEPER_ROLE: control
-      DATABASE_URL: postgresql+psycopg://gatekeeper_app:app_local_pw@postgres:5432/gatekeeper
-      MIGRATION_DATABASE_URL: postgresql+psycopg://gatekeeper_owner:owner_local_pw@postgres:5432/gatekeeper
+      DATABASE_URL: postgresql+psycopg://gatekeeper_app:${APP_DB_PASSWORD:-app_local_pw}@postgres:5432/gatekeeper
+      MIGRATION_DATABASE_URL: postgresql+psycopg://gatekeeper_owner:${OWNER_DB_PASSWORD:-owner_local_pw}@postgres:5432/gatekeeper
       REDIS_URL: redis://redis:6379/0
     depends_on:
       postgres:

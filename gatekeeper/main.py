@@ -2,16 +2,19 @@
 
 import asyncio
 import re
+import traceback
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+import httpx2
 import structlog
 from fastapi import FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
+from starlette.background import BackgroundTask
 from starlette.middleware.sessions import SessionMiddleware
 from starlette.staticfiles import StaticFiles
 
@@ -21,8 +24,18 @@ from gatekeeper.models import ApiError, error_response
 
 REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9-]{8,64}$")
 STATIC_DIR = Path(__file__).parent / "static"
+ERROR_REPORT_TIMEOUT_SECONDS = 5
 
 log = structlog.get_logger()
+
+
+async def send_error_report(report: dict[str, str]) -> None:
+    try:
+        async with httpx2.AsyncClient(timeout=ERROR_REPORT_TIMEOUT_SECONDS) as client:
+            response = await client.post(settings.error_report_webhook_url, json=report)
+            response.raise_for_status()
+    except (httpx2.HTTPError, httpx2.InvalidURL) as exc:
+        log.error("error report failed", error_type=type(exc).__name__)
 
 
 def create_app(role: str) -> FastAPI:
@@ -89,13 +102,35 @@ def create_app(role: str) -> FastAPI:
 
     @app.exception_handler(Exception)
     async def handle_unexpected_error(request: Request, exc: Exception) -> JSONResponse:
-        log.error("unhandled error", path=request.url.path, error_type=type(exc).__name__)
-        return error_response(
+        request_id = request.state.request_id
+        error_type = type(exc).__name__
+        # Where it broke, not the exception's text: that text can quote the data being handled.
+        frame = traceback.extract_tb(exc.__traceback__)[-1]
+        location = f"{Path(frame.filename).name}:{frame.lineno} in {frame.name}"
+        log.error(
+            "unhandled error",
+            path=request.url.path,
+            error_type=error_type,
+            location=location,
+            request_id=request_id,
+        )
+        response = error_response(
             "internal_error",
             "Something went wrong on our side. Quote the request id when you report it.",
             500,
-            request.state.request_id,
+            request_id,
         )
+        if settings.error_report_webhook_url:
+            report = {
+                "request_id": request_id,
+                "path": request.url.path,
+                "method": request.method,
+                "error_type": error_type,
+                "message": location,
+                "build_sha": settings.build_sha,
+            }
+            response.background = BackgroundTask(send_error_report, report)
+        return response
 
     @app.get("/health")
     async def health() -> dict[str, str]:
